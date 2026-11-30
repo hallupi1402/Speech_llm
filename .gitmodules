@@ -1,0 +1,6 @@
+[submodule "references/AVSRCocktail"]
+	path = references/AVSRCocktail
+	url = https://github.com/nguyenvulebinh/AVSRCocktail.git
+[submodule "references/viCocktail"]
+	path = references/viCocktail
+	url = https://github.com/nguyenvulebinh/viCocktail.git
