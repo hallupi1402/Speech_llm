@@ -4,10 +4,10 @@ Repo đã có notebook chạy smoke train: [notebooks/kaggle_vicocktail_hmoe.ipy
 
 ## Cách mở và chạy
 
-1. Trong VS Code, commit các file của nhánh `exp/vi-moe` rồi push lên GitHub. Repo hiện chưa có remote nên cần tạo/chọn GitHub repository và gắn remote trước khi push. Kaggle cần đọc được repo đó; với private repo cần cấu hình quyền truy cập.
+1. Notebook dùng repo `https://github.com/hallupi1402/Speech_llm.git`, nhánh `exp/vi-moe`. Đảm bảo repo/nhánh đã được push và Kaggle có quyền đọc.
 2. Mở Kaggle → **Code → New Notebook**. Trong notebook chọn **File → Import Notebook**, rồi chọn file `notebooks/kaggle_vicocktail_hmoe.ipynb` trên máy. Kaggle có hướng dẫn Notebook tại [Getting Started](https://www.kaggle.com/docs/notebooks).
 3. Trong notebook, chọn **GPU T4 x2** và bật **Internet**.
-4. Sửa `REPO_URL` ở cell đầu thành URL GitHub của bạn. Chạy các cell lần lượt từ trên xuống. Cell tải checkpoint AV1 đã huấn luyện tiếng Việt (~1,68 GB); dữ liệu train được stream từ Hugging Face theo revision đã ghim, không tải toàn bộ 114 GB trước.
+4. Chạy các cell lần lượt từ trên xuống. Cell đầu clone repo và submodule; cell sau tải checkpoint AV1 đã huấn luyện tiếng Việt (~1,68 GB). Dữ liệu train được stream từ Hugging Face theo revision đã ghim, không tải toàn bộ 114 GB trước.
 5. Smoke run bật H-MoE, đóng băng encoder, batch 1, và chạy 5 optimizer steps cùng validation nhỏ. Nếu các bước hoàn tất, checkpoint nằm ở `/kaggle/working/checkpoints/hmoe-smoke`.
 6. Để train một lượt qua split train, đổi `RUN_FULL_TRAINING = True` trong cell train rồi chạy cell đó lại. Cấu hình dùng batch 1, mở encoder, giữ 1.024 clip làm validation, lưu/eval mỗi 2.000 bước và tối đa 3 checkpoint. Đây là cấu hình khởi đầu; thời lượng chưa đo trên Kaggle.
 7. Lưu output run thành Kaggle Dataset. Khi resume ở phiên mới, gắn Dataset đó làm Input và đặt `RESUME_OUTPUT_DIR` là thư mục chứa các `checkpoint-*`; notebook sẽ chép checkpoint vào `/kaggle/working` rồi tự resume. Lưu commit code và revision dataset/checkpoint để tái lập.
@@ -16,7 +16,7 @@ Notebook tách một validation nhỏ từ split `train` sau khi shuffle; không
 
 ## Nếu notebook báo lỗi
 
-- `REPO_URL` còn giá trị mẫu: sửa URL, push branch trước rồi chạy lại cell clone.
+- Clone lỗi: kiểm tra nhánh `exp/vi-moe` đã được push lên repo và notebook có Internet/quyền đọc.
 - Không thấy tokenizer/submodule: xác nhận `git submodule update --init --recursive` chạy thành công.
 - CUDA unavailable: bật GPU trong Notebook settings rồi restart session.
 - Lỗi import/giải mã video: cell dependency cài TorchCodec theo phiên bản Torch có sẵn. Nếu Kaggle dùng bản Torch mới hơn bảng trong notebook, cập nhật phiên bản tương thích theo [bảng TorchCodec](https://github.com/meta-pytorch/torchcodec#compatibility-with-torch-versions).
