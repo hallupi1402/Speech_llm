@@ -18,7 +18,7 @@ import argparse
 
 os.environ["HF_HUB_ETAG_TIMEOUT"] = "600"  # seconds
 os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "600"
-os.environ['WANDB_PROJECT'] = 'mcorec'
+os.environ.setdefault("WANDB_PROJECT", "mcorec")
 
 # NCCL_DEBUG=WARN OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=4,5 torchrun --nproc_per_node 2 script/train.py \
 # --streaming_dataset \

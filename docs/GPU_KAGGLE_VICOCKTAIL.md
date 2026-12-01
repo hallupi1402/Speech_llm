@@ -7,12 +7,15 @@ Repo đã có notebook chạy smoke train: [notebooks/kaggle_vicocktail_hmoe.ipy
 1. Notebook dùng repo `https://github.com/hallupi1402/Speech_llm.git`, nhánh `exp/vi-moe`. Đảm bảo repo/nhánh đã được push và Kaggle có quyền đọc.
 2. Mở Kaggle → **Code → New Notebook**. Trong notebook chọn **File → Import Notebook**, rồi chọn file `notebooks/kaggle_vicocktail_hmoe.ipynb` trên máy. Kaggle có hướng dẫn Notebook tại [Getting Started](https://www.kaggle.com/docs/notebooks).
 3. Trong notebook, chọn **GPU T4 x2** và bật **Internet**.
-4. Chạy các cell lần lượt từ trên xuống. Cell đầu clone repo và submodule; cell sau tải checkpoint AV1 đã huấn luyện tiếng Việt (~1,68 GB). Dữ liệu train được stream từ Hugging Face theo revision đã ghim, không tải toàn bộ 114 GB trước.
-5. Smoke run bật H-MoE, đóng băng encoder, batch 1, và chạy 5 optimizer steps cùng validation nhỏ. Nếu các bước hoàn tất, checkpoint nằm ở `/kaggle/working/checkpoints/hmoe-smoke`.
-6. Để train một lượt qua split train, đổi `RUN_FULL_TRAINING = True` trong cell train rồi chạy cell đó lại. Cấu hình dùng batch 1, mở encoder, giữ 1.024 clip làm validation, lưu/eval mỗi 2.000 bước và tối đa 3 checkpoint. Đây là cấu hình khởi đầu; thời lượng chưa đo trên Kaggle.
-7. Lưu output run thành Kaggle Dataset. Khi resume ở phiên mới, gắn Dataset đó làm Input và đặt `RESUME_OUTPUT_DIR` là thư mục chứa các `checkpoint-*`; notebook sẽ chép checkpoint vào `/kaggle/working` rồi tự resume. Lưu commit code và revision dataset/checkpoint để tái lập.
+4. Trong Kaggle **Add-ons → Secrets**, thêm secret `WANDB_API_KEY` từ tài khoản Weights & Biases. Không ghi API key vào notebook.
+5. Chạy các cell lần lượt từ trên xuống. Notebook clone repo và submodule, đăng nhập W&B, tải checkpoint AV1 tiếng Việt (~1,68 GB), rồi stream dữ liệu train từ Hugging Face.
+6. Smoke run bật H-MoE, đóng băng encoder, batch 1, và chạy 5 optimizer steps cùng validation nhỏ. W&B log train/eval loss, learning rate và step trong project `vicocktail-av1-hmoe`.
+7. Để train một lượt qua split train, đổi `RUN_FULL_TRAINING = True` trong cell train rồi chạy cell đó lại. Cấu hình dùng batch 1, mở encoder, giữ 1.024 clip làm validation, LR `1e-4`, warmup 4.000 bước, lưu/eval mỗi 2.000 bước, tối đa 3 checkpoint.
+8. Lưu output run thành Kaggle Dataset. Khi resume ở phiên mới, gắn Dataset đó làm Input và đặt `RESUME_OUTPUT_DIR` là thư mục chứa các `checkpoint-*`; notebook sẽ chép checkpoint vào `/kaggle/working` rồi tự resume. Lưu commit code và revision dataset/checkpoint để tái lập.
 
 Notebook tách một validation nhỏ từ split `train` sau khi shuffle; không dùng chín split test để chọn checkpoint. Chạy evaluation trên chín điều kiện sau khi train để so WER. Split test đầy đủ chưa được nối vào evaluator của notebook.
+
+W&B được bật bằng `--report_to wandb`; Trainer tự log loss train/eval, learning rate và step. WER và các loss CTC/Attention/router riêng chưa được nối thành metric W&B.
 
 ## Nếu notebook báo lỗi
 
