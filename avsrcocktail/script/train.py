@@ -189,6 +189,8 @@ if __name__ == "__main__":
     parser.add_argument("--dataloader_num_workers", type=int, default=10)
     parser.add_argument("--save_total_limit", type=int, default=500)
     parser.add_argument("--freeze_encoder", action="store_true")
+    parser.add_argument("--train_decoder_only", action="store_true")
+    parser.add_argument("--train_row_offset", type=int, default=0)
     parser.add_argument("--tokenizer_model")
     parser.add_argument("--tokenizer_units")
     parser.add_argument("--checkpoint_name", type=str, default="avsr_avhubert_ctcattn")
@@ -197,6 +199,8 @@ if __name__ == "__main__":
     parser.add_argument("--output_dir", type=str, default=os.path.join(os.path.dirname(os.path.dirname(__file__)), f"model-bin"))
 
     args = parser.parse_args()
+    if args.train_row_offset < 0 or (args.train_row_offset and args.dataset != "vicocktail"):
+        parser.error("--train_row_offset must be nonnegative and applies to ViCocktail only")
 
     streaming_dataset = True if args.streaming_dataset else False
     include_mcorec = True if args.include_mcorec else False
@@ -255,8 +259,25 @@ if __name__ == "__main__":
 
     if avsr_model.config.odim != len(text_transform.token_list):
         parser.error("Tokenizer vocabulary size differs from the checkpoint odim")
-    if args.freeze_encoder:
+    if args.train_decoder_only:
+        avsr_model.requires_grad_(False)
+        avsr_model.avsr.decoder.requires_grad_(True)
+        if avsr_model.avsr.proj_decoder is not None:
+            avsr_model.avsr.proj_decoder.requires_grad_(True)
+
+        # Trainer calls model.train() again before each step.
+        def keep_frozen_in_eval(module, inputs):
+            module.eval()
+
+        avsr_model.avsr.encoder.register_forward_pre_hook(keep_frozen_in_eval)
+        avsr_model.avsr.ctc.register_forward_pre_hook(keep_frozen_in_eval)
+    elif args.freeze_encoder:
         avsr_model.avsr.encoder.requires_grad_(False)
+    print("Trainable parameters:", sum(p.numel() for p in avsr_model.parameters() if p.requires_grad))
+    print("Encoder / CTC / decoder trainable:", *(
+        any(p.requires_grad for p in module.parameters())
+        for module in (avsr_model.avsr.encoder, avsr_model.avsr.ctc, avsr_model.avsr.decoder)
+    ))
     
     # Load dataset
     if args.dataset == "vicocktail":
@@ -267,6 +288,8 @@ if __name__ == "__main__":
             validation_samples=args.validation_samples,
             shuffle_buffer=args.shuffle_buffer,
         )
+        if args.train_row_offset:
+            train_dataset = train_dataset.skip(args.train_row_offset)
         interference_dataset = None
         collator_type = ViCocktailDataCollator
     else:
@@ -318,7 +341,7 @@ if __name__ == "__main__":
         weight_decay=0.005,
         warmup_steps=warmup_steps,
         save_total_limit=args.save_total_limit,
-        ignore_data_skip=True,
+        ignore_data_skip=args.dataset != "vicocktail",
         dataloader_drop_last=True,
         dataloader_pin_memory=True,
         # save_safetensors=False,
@@ -346,3 +369,6 @@ if __name__ == "__main__":
     else:
         print("Resuming from checkpoint")
         trainer.train(resume_from_checkpoint=model_name_or_path)
+
+    if args.dataset == "vicocktail":
+        trainer.save_model(os.path.join(output_dir, "final"))
