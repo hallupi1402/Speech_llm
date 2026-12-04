@@ -18,6 +18,8 @@ class HierarchicalMoE(nn.Module):
         self.audio_router = nn.Linear(idim, 4, bias=False)
         self.visual_router = nn.Linear(idim, 4, bias=False)
         self.group_router = nn.Linear(idim, 2, bias=False)
+        self.smoke_tracking = False
+        self.last_smoke_routing = None
 
     @staticmethod
     def _dispatch(tokens, choices, experts):
@@ -47,6 +49,18 @@ class HierarchicalMoE(nn.Module):
 
         valid_tokens, modalities = router_inputs
         valid = valid_tokens.flatten()
+        if self.smoke_tracking:
+            audio_counts = torch.bincount(audio_choices[valid], minlength=4)
+            visual_counts = torch.bincount(visual_choices[valid], minlength=4)
+            valid_count = int(valid.sum().item())
+            if int(audio_counts.sum().item()) != valid_count or int(visual_counts.sum().item()) != valid_count:
+                raise AssertionError("Each valid token must be routed to one expert per group")
+            self.last_smoke_routing = {
+                "valid_tokens": valid_count,
+                "audio_counts": audio_counts.detach().cpu().tolist(),
+                "visual_counts": visual_counts.detach().cpu().tolist(),
+                "modalities": modalities.detach().cpu().tolist(),
+            }
         group_probs = group_probs[valid]
         modalities = modalities[:, None, :].expand(-1, x.shape[1], -1)[valid_tokens]
         count = valid.sum().clamp_min(1)
@@ -70,4 +84,10 @@ class HierarchicalMoE(nn.Module):
             logits[valid].logsumexp(dim=-1).square().sum() / count
             for logits in (audio_logits, visual_logits, group_logits)
         )
-        return output, torch.stack((balancing, biasing, z_loss))
+        losses = torch.stack((balancing, biasing, z_loss))
+        if self.smoke_tracking:
+            self.last_smoke_routing["router_losses"] = losses.detach().float().cpu().tolist()
+        return output, losses
+
+    def enable_smoke_tracking(self):
+        self.smoke_tracking = True

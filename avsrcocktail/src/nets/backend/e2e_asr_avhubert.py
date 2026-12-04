@@ -62,6 +62,11 @@ class E2E(torch.nn.Module):
         # )
         
         self.use_hmoe = getattr(args, "use_hmoe", False)
+        self.hmoe_smoke_check = False
+        self.benchmark_av = False
+        self._smoke_mode_step = 0
+        self.smoke_modes_seen = set()
+        self.smoke_metrics = None
         if self.use_hmoe and (args.dlayers < 1 or not 0 < args.mtlalpha < 1):
             raise ValueError("H-MoE requires at least one decoder layer and joint CTC/attention loss")
         self.encoder = AVHubertModel(args)
@@ -121,10 +126,18 @@ class E2E(torch.nn.Module):
             self.ctc = None
 
     def _sample_modalities(self, batch_size, device):
+        if self.benchmark_av:
+            return torch.ones((batch_size, 2), dtype=torch.bool, device=device)
         if self.encoder.modality == "audio":
             return torch.tensor([True, False], device=device).expand(batch_size, -1)
         if self.encoder.modality == "video":
             return torch.tensor([False, True], device=device).expand(batch_size, -1)
+        if self.hmoe_smoke_check:
+            schedule = ((True, True), (True, False), (False, True))
+            mode = schedule[self._smoke_mode_step % len(schedule)]
+            self._smoke_mode_step += 1
+            selected = torch.tensor(mode, dtype=torch.bool, device=device)
+            return selected.unsqueeze(0).expand(batch_size, -1)
         draw = torch.rand(batch_size, device=device)
         return torch.stack((draw >= 0.125, (draw < 0.125) | (draw >= 0.25)), dim=-1)
 
@@ -175,6 +188,31 @@ class E2E(torch.nn.Module):
         if modality_mask is not None:
             balancing, biasing, z_loss = router_losses
             loss = loss + 0.01 * balancing + 0.01 * biasing + 0.001 * z_loss
+        if self.hmoe_smoke_check:
+            if modality_mask is None or router_losses is None:
+                raise AssertionError("H-MoE smoke check requires router inputs and losses")
+            mode = tuple(bool(value) for value in modality_mask[0].tolist())
+            self.smoke_modes_seen.add(mode)
+            layer_routes = [
+                layer.feed_forward.last_smoke_routing for layer in self.decoder.decoders
+            ]
+            if any(route is None for route in layer_routes):
+                raise AssertionError("Missing H-MoE routing counts")
+            self.smoke_metrics = {
+                "mode": mode,
+                "loss": loss.detach().float().item(),
+                "loss_ctc": loss_ctc.detach().float().item(),
+                "loss_att": loss_att.detach().float().item(),
+                "router_losses": router_losses.detach().float().cpu().tolist(),
+                "routes": layer_routes,
+            }
+            if not all(numpy.isfinite(value) for value in (
+                self.smoke_metrics["loss"],
+                self.smoke_metrics["loss_ctc"],
+                self.smoke_metrics["loss_att"],
+                *self.smoke_metrics["router_losses"],
+            )):
+                raise FloatingPointError("H-MoE smoke check produced a non-finite loss")
 
         acc = th_accuracy(
             pred_pad.view(-1, self.odim), ys_out_pad, ignore_label=self.ignore_id
