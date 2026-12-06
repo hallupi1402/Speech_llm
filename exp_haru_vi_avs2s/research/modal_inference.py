@@ -18,6 +18,7 @@ import modal
 
 APP_NAME = "haru-4b-vietnamese-baseline"
 MODEL_ID = "higurashi-ai/Haru-4B"
+HARU_4B_REVISION = "8d6e83bcd3701a76fc27a764965665da1df7da78"
 INPUTS = {
     "english_pipeline": "en.wav",
     "vietnamese_codec_reconstruction": "vi_reconstruct.wav",
@@ -171,10 +172,8 @@ def evaluate(
                 )
                 session = DuplexSession(model, system_prompt=card, reference=reference, config=config)
                 frames = [session.start()]
-                for i in range(count - 1):
-                    chunk = padded[i * FRAME_SAMPLES : (i + 1) * FRAME_SAMPLES]
-                    frames.append(session.step(chunk))
-                out = np.concatenate([frame.audio for frame in frames])[:len(audio)]
+                frames.extend(session.step(chunk) for chunk in padded.reshape(-1, FRAME_SAMPLES))
+                out = np.concatenate([frame.audio for frame in frames])
                 elapsed = time.perf_counter() - started
                 text = "".join(frame.text for frame in frames).strip()
                 frame_times = [round(frame.seconds, 6) for frame in frames]
@@ -183,13 +182,17 @@ def evaluate(
                     "latency_seconds": round(elapsed, 4),
                     "rtf": round(elapsed / (len(audio) / SAMPLE_RATE), 4),
                     "median_step_ms": round(float(np.median(frame_times[1:])) * 1000, 2) if len(frame_times) > 1 else 0,
+                    "p95_step_ms": round(float(np.percentile(frame_times[1:], 95)) * 1000, 2),
                     "peak_vram_mib": round(torch.cuda.max_memory_allocated() / 2**20, 1),
                     "text": text,
                     "frames": len(frames),
+                    "user_frames": count,
+                    "seed": config.seed,
+                    "output_duration_seconds": round(len(out) / SAMPLE_RATE, 3),
                 }
                 save_audio(case_dir / "output.wav", out)
                 (case_dir / "transcript.txt").write_text(text + "\n", encoding="utf-8")
-                (case_dir / "frames.jsonl").write_text("".join(json.dumps({"frame": f.index, "text": f.text}, ensure_ascii=False) + "\n" for f in frames), encoding="utf-8")
+                (case_dir / "frames.jsonl").write_text("".join(json.dumps({"frame": f.index, "token": f.token, "text": f.text}, ensure_ascii=False) + "\n" for f in frames), encoding="utf-8")
 
             (case_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
             manifest["cases"][case] = metrics
@@ -442,4 +445,69 @@ def main(
         path = output / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
+    print(f"Saved {len(artifacts)} artifacts to {output.resolve()}")
+
+
+@app.function(
+    image=image.add_local_file(Path(__file__).with_name("codec_smoke.py"), "/root/codec_smoke.py"),
+    gpu="L4",
+    timeout=600,
+    cpu=2,
+    memory=8192,
+    max_containers=1,
+    single_use_containers=True,
+    volumes={"/cache": cache},
+)
+def codec_probe(samples):
+    from importlib.metadata import version
+
+    from codec_smoke import run_codec_smoke
+    from huggingface_hub.constants import HF_HUB_CACHE
+
+    checkpoint = Path(HF_HUB_CACHE) / f"models--{MODEL_ID.replace('/', '--')}" / "snapshots" / HARU_4B_REVISION
+    for name in ("config.json", "model.safetensors"):
+        if not (checkpoint / name).is_file():
+            raise FileNotFoundError(f"Cached Haru checkpoint is missing {checkpoint / name}")
+    with tempfile.TemporaryDirectory() as tmp:
+        output = Path(tmp) / "codec"
+        run_codec_smoke(checkpoint, HARU_4B_REVISION, samples, output, device="cuda")
+        runtime = {
+            "haru_commit": subprocess.check_output(
+                ["git", "-C", "/opt/Haru", "rev-parse", "HEAD"], text=True,
+            ).strip(),
+            "packages": {name: version(name) for name in (
+                "haru-speech", "huggingface-hub", "torch", "transformers", "numpy", "scipy",
+                "soundfile", "safetensors",
+            )},
+        }
+        (output / "runtime.json").write_text(json.dumps(runtime, indent=2) + "\n")
+        return {path.relative_to(output).as_posix(): path.read_bytes() for path in output.rglob("*") if path.is_file()}
+
+
+@app.local_entrypoint()
+def run_codec(manifest: str, output_dir: str, max_samples: int = 1):
+    from research.codec_smoke import read_samples
+
+    if not 1 <= max_samples <= 10:
+        raise SystemExit("--max-samples must be between 1 and 10")
+    if not re.fullmatch(r"[0-9a-f]{40}", HARU_GIT_REF):
+        raise SystemExit("Set HARU_GIT_REF to the full audited Haru commit")
+    output = Path(output_dir)
+    if output.exists():
+        raise SystemExit(f"Output directory already exists: {output}")
+    samples = read_samples(Path(manifest), max_samples)
+    print(json.dumps({
+        "samples": [row["sample_id"] for row, _ in samples],
+        "upload_bytes": sum(len(audio) for _, audio in samples),
+        "haru_commit": HARU_GIT_REF,
+        "checkpoint_revision": HARU_4B_REVISION,
+        "gpu": "L4",
+        "timeout_seconds": 600,
+    }), flush=True)
+    artifacts = codec_probe.remote(samples)
+    output.mkdir(parents=True, exist_ok=False)
+    for name, content in artifacts.items():
+        target = output / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
     print(f"Saved {len(artifacts)} artifacts to {output.resolve()}")

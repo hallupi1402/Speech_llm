@@ -8,6 +8,11 @@
 | 06/12/2026 | Manifest → codec CLI | Một WAV giả ở 16 kHz, transcript tiếng Việt | Tạo một record JSONL. `--dry-run` đọc đúng sample ID và kết thúc mà chưa tạo thư mục kết quả. |
 | 06/12/2026 | AV1 header + clip metadata | AV1 `b8a1fa5`, clip `test_snr_n5_interferer_1/0000000000.mp4` | 24 lớp trong header, chiều config 1.024, vocab 2.057. FFprobe đo 206 video frame, 25 fps, ảnh 96×96 và audio 16 kHz. |
 | 06/12/2026 | AV1 CPU forward | Cùng clip và checkpoint | Dừng khi import `transformers`. Không có số đo model. |
-| Chờ | Baseline, codec thật, AV1 inference và parity trainer | Pin và lệnh trong [PROGRESS.md](PROGRESS.md) | Chưa chạy. |
+| 06/12/2026 | Codec L4, lần đầu | Haru `69442f2`, cache checkpoint `8d6e83b`, QA tổng hợp | Bản Hugging Face Hub trong container yêu cầu file tài liệu phụ khi gọi `snapshot_download` với `local_files_only=True`. Dừng trước encode. [Log Modal](https://modal.com/apps/yennguyen140205/main/ap-1MoeozHKPp14tdDb5L6PrA). |
+| 06/12/2026 | Codec L4, lần chạy lại | Cùng pin và WAV, mở hai file codec từ cache. Torch 2.15.0, Transformers 5.26.0, Hugging Face Hub 2.6.0 | 5,067 s input, 38 frame và 0 sample padding. Hai đường tái tạo mất 2,536 s tổng cộng (RTF 0,5004), peak CUDA 1.510,7 MiB. RMSE offline/stream 0,000850, chênh raw latent lớn nhất 0,125. SNR WAV so input lần lượt 8,4987 và 8,4926 dB, mỗi WAV tái tạo có 5 sample chạm biên PCM. [Log Modal](https://modal.com/apps/yennguyen140205/main/ap-AGZIuEgRGVRzis5SrQsMEi). |
+| 06/12/2026 | VIVOS từ Zenodo | Archive chính thức DOI `10.5281/zenodo.7068130` | URL tải trả 504 qua hai lần thử. API file timeout. Chưa có archive trong workspace. |
+| Chờ | Baseline, gate VIVOS, AV1 runtime và parity trainer | Pin và lệnh trong [PROGRESS.md](PROGRESS.md) | Chưa chạy. |
 
 Lệnh kiểm thử và probe trong [PROGRESS.md](PROGRESS.md). Lệnh đọc thông số clip cục bộ dùng `ffprobe -v error -show_entries stream=codec_type,width,height,r_frame_rate,nb_frames,sample_rate -of json ../Vietnamese-MoHAVE/artifacts/vicocktail-smoke/test_snr_n5_interferer_1/0000000000.mp4`.
+
+Kết quả L4 nằm trong `artifacts/codec-modal-qa-smoke/`. Peak đo CUDA allocated trong thời gian reconstruct, gồm trọng số codec đang giữ trên GPU. RTF gộp hai đường offline và streaming và có thể gồm warm-up. Sai số PCM và SNR mô tả waveform. Gate VIVOS cần mẫu thật có transcript và kiểm tra thanh điệu.

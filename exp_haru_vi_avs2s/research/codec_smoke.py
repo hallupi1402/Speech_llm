@@ -6,6 +6,7 @@ import math
 import time
 from pathlib import Path
 
+
 def load_manifest(path, max_samples):
     if max_samples < 1:
         raise ValueError("max_samples must be positive")

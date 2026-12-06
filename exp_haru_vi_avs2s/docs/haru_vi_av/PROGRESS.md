@@ -4,8 +4,8 @@ Ngày 06/12/2026, phạm vi đã chốt là đợt đầu theo mục 12, dùng V
 
 | Mốc | Kết quả |
 | --- | --- |
-| M0 audit | Đã truy vết PCM → VibeVoice → embedding ba stream → Qwen → text/MeanFlow → PCM và feedback. Đã xác định pin code, model và tài liệu upstream. Chưa chạy lại baseline English/VI trên checkpoint. Harness replay cũ ghi thân WAV với độ dài input nhưng dùng `start()` làm output frame đầu, sau đó chỉ đưa `count-1` user frame. Khi đo phản hồi cuối câu, feeder phải đưa đủ user frames và có khoảng lặng sau câu. |
-| M1 codec smoke | `research/vivos_manifest.py` lập manifest từ VIVOS đã giải nén. `research/codec_smoke.py` nạp riêng VibeVoice và buffer normalization, đo offline/streaming, xuất WAV đã trim và JSON. Đã kiểm thử CPU với codec giả, chưa chạy checkpoint thật. |
+| M0 audit | Đã truy vết PCM → VibeVoice → embedding ba stream → Qwen → text/MeanFlow → PCM và feedback. Đã xác định pin code, model và tài liệu upstream. Replay nay giữ model frame 0, gửi cả user frame cuối và ghi token, seed, p95 bước. Chưa chạy lại baseline English/VI. |
+| M1 codec smoke | CLI local và adapter Modal chạy chung module codec. L4 đã tái tạo một WAV QA tổng hợp với snapshot đã ghim. VIVOS chính thức chưa tải thành công do Zenodo trả HTTP 504. Chưa chấm gate M1. |
 | A0 AV1 | `research/av1_smoke.py` đọc header thành công. Đã thử chạy clip CPU, dừng tại import `transformers`. Chưa đo shape, tốc độ, WER và peak memory encoder. |
 | B1 draft | `research/haru_training.py` thêm full-sequence forward có gradient. Test toy xác nhận shift, mask, gradient và perturbation. Còn parity checkpoint thật và xác minh B2. |
 
@@ -37,7 +37,18 @@ timeout 10m python research/codec_smoke.py --manifest artifacts/m1/vivos-test.js
   --seed 1234 --max-samples 1 --output-dir artifacts/m1/codec-one --device cuda
 ```
 
-Có thể chạy probe trên một máy có CUDA BF16, ví dụ L4. Codec script chỉ đọc nhóm `codec.*` và hai buffer từ snapshot Haru, nhưng vẫn cần file checkpoint upstream trên đĩa. Chưa đo VRAM cho script codec độc lập. Pilot cũ có full checkpoint đã đo 10.502,5 MiB L4. Nếu cache trống, tải snapshot Haru khoảng 10,5 GB và archive VIVOS khoảng 1,47 GB cần phê duyệt riêng. [Báo cáo pilot cũ](../baseline_report.md).
+Có thể chạy probe trên một máy có CUDA BF16, ví dụ L4. Codec script chỉ đọc nhóm `codec.*` và hai buffer từ snapshot Haru, nhưng vẫn cần file checkpoint upstream trên đĩa. Pilot cũ với full checkpoint đã đo 10.502,5 MiB L4. Nếu cache trống, tải snapshot Haru khoảng 10,5 GB cần phê duyệt riêng. Lượt tải archive VIVOS khoảng 1,47 GB đã được duyệt và đang vướng lỗi Zenodo. [Báo cáo pilot cũ](../baseline_report.md).
+
+Adapter Modal dùng một L4 với timeout 600 giây phía server, mở đúng revision trong volume `haru-4b-hf-cache` và đọc hai file `config.json`, `model.safetensors`. Mỗi lần nhận 1–10 mẫu và trả WAV, JSON và phiên bản thư viện. Ví dụ sau dùng manifest 10 mẫu đã tạo ở trên, chọn một mẫu khi có phê duyệt cho lượt chạy.
+
+```bash
+HARU_GIT_REF=69442f20726c72d72c43e8ed09328dfe2aec1772 \
+  modal run -m research.modal_inference::run_codec \
+  --manifest artifacts/m1/vivos-test.jsonl \
+  --max-samples 1 --output-dir artifacts/m1/vivos-l4-one
+```
+
+Pilot kỹ thuật thành công ngày 06/12/2026 dùng `qa-smoke-user`, một clip tổng hợp tiếng Việt. Có 38 khung latent từ 121.600 sample, 2,536 s cho hai đường tái tạo, peak CUDA allocated 1.510,7 MiB, RMSE PCM offline/stream 0,00085 trước lưu WAV. Ba WAV đã kiểm tra đều mono 24 kHz và cùng số sample. Kết quả lưu tại `artifacts/codec-modal-qa-smoke/`. Chi tiết về hai lần chạy có trong [sổ thí nghiệm](EXPERIMENTS.md).
 
 ### AV1
 
@@ -69,4 +80,4 @@ Mốc dự trù cho một lượt 10 phút là khoảng 0,124 USD tiền L4 ho�
 
 ## Gate còn mở
 
-M0 cần replay English/VI mới với pin trên và thử lời chen trực tiếp. M1 cần snapshot cùng VIVOS, số đo parity và nghe/chấm tái tạo. A0 cần môi trường AV riêng để chạy clip thật và so transcript. B1 cần parity incremental/full sequence trên checkpoint. Chưa bắt đầu huấn luyện, chưa tải corpus/checkpoint và chưa chạy GPU mới.
+M0 cần replay English/VI với pin trên và thử lời chen trực tiếp. M1 đã có snapshot và kết quả pilot kỹ thuật, còn thiếu VIVOS và điểm intelligibility/CER. A0 cần môi trường AV riêng để chạy clip thật và so transcript. B1 cần kiểm tra incremental/full sequence trên checkpoint. Hai lần gọi Modal chỉ dành cho pilot codec tổng hợp theo phê duyệt. Các lượt mới cần phạm vi dữ liệu và ngân sách tương ứng.

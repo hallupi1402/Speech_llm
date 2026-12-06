@@ -4,7 +4,7 @@
 
 Mã Haru ở commit `69442f20726c72d72c43e8ed09328dfe2aec1772`. Checkpoint đề xuất cho các lượt mới là `higurashi-ai/Haru-4B@8d6e83bcd3701a76fc27a764965665da1df7da78`. Config ghi BF16, mono 24 kHz, 3.200 sample/khung, 7,5 Hz, latent 64 chiều. Qwen3.5-4B có hidden size 2.560, vocab 248.320 và 32 lớp với linear attention xen full attention. PAD là `248076`, EOP là `248071`. [Config](https://huggingface.co/higurashi-ai/Haru-4B/blob/8d6e83bcd3701a76fc27a764965665da1df7da78/config.json), [mã Haru](https://github.com/higurashi-ai/Haru/tree/69442f20726c72d72c43e8ed09328dfe2aec1772).
 
-| API | Hợp đồng đọc từ mã |
+| Interface | Hợp đồng đọc từ mã |
 | --- | --- |
 | `codec.encode(audio)` | PCM float `[S]` hoặc `[B,S]` → raw latent mean `[B,ceil(S/3200),64]` với trạng thái khởi tạo mới. |
 | `codec.decode(latents)` | Raw `[B,T,64]` → PCM `[B,T*3200]` với trạng thái khởi tạo mới. |
@@ -29,3 +29,14 @@ README upstream giới thiệu mã inference. Blog ghi trainer và technical rep
 Probe gọi encoder `AVHubertAVSR.avsr.encoder(input_features=audios, video=videos).last_hidden_state` qua code AVSRCocktail. Collator upstream căn audio 16 kHz tới 640 sample mỗi khung hình, xếp bốn khung log-filterbank thành 104 chiều và crop miệng về 88×88. Hình dạng suy ra từ code là audio `[B,104,T]`, video `[B,1,T,88,88]`, đầu ra `[B,T,1024]`. Header địa phương xác nhận 24 lớp encoder. Runtime shape chưa đo. Probe giữ CTC và attention decoder để thử chép lời trước khi chọn làm encoder riêng. [AVSRCocktail tại revision đã ghim](https://github.com/nguyenvulebinh/AVSRCocktail/tree/51107b66864c42687638a00df8dd398ec9210872), [ViCocktail paper](https://www.isca-archive.org/interspeech_2025/nguyen25d_interspeech.pdf).
 
 Encoder toàn clip dùng self-attention hai chiều với mask padding. Frontend video có convolution theo thời gian kernel 5, padding đối xứng. AV1 toàn clip vì vậy có ngữ cảnh tương lai. Bước A0/A1 sẽ cần đo cửa sổ quá khứ, dùng timestamp thực để nối 25 Hz với 7,5 Hz, và thử thay đổi khung tương lai để kiểm tra causality. [Mã encoder và frontend](https://github.com/nguyenvulebinh/AVSRCocktail/tree/51107b66864c42687638a00df8dd398ec9210872/src/nets/backend/backbones).
+
+## Thiết kế codebase theo các gate
+
+| Module và seam | Interface mà caller và test cùng dùng | Locality và thứ tự triển khai |
+| --- | --- | --- |
+| **Codec probe** trong `research/codec_smoke.py` | `run_codec_smoke(checkpoint, revision, samples, output_dir, ...)` nhận mẫu đã chọn từ manifest và bytes audio. Xuất WAV cùng thời lượng, số đo latent và số đo so offline với streaming. | Đã dùng chung cho CLI local và adapter Modal. Module giữ codec, normalization, padding, trim và reset. Modal giữ GPU, cache và vận chuyển artifact. Nếu bỏ module, hai đường chạy phải tự thực hiện cùng phép đo. |
+| **Haru replay** trong `research/modal_inference.py` | Một lượt session nhận PCM theo đúng biên 3.200 mẫu. Giữ khung mở đầu và xuất cả audio sinh sau khung người dùng cuối. Ghi token, seed và timing theo khung. | M0 dựa trên session upstream. Kiểm tra khung cuối và seed bằng hai lượt replay trên cùng dữ liệu trước khi dùng kết quả làm đối chứng. |
+| **AVEnhancer**, sau A0 và M1 | Seam ở raw user latent trước `HaruModel.embed`. Bypass và enhancer có thể nhận cùng user latent, trả cùng shape `[B,T,64]`. Adapter huấn luyện sử dụng timestamp và video đã có tại thời điểm dự đoán. | Giữ normalization, chính sách cửa sổ và fallback trong module enhancer. Test qua seam này với bypass, video bị thiếu, video bị tráo và perturbation ở tương lai. Chỉ chốt interface timestamp sau khi đã đo A0. |
+| **Teacher forcing** trong `research/haru_training.py` | Clip dense đã căn chỉnh vào forward. Hidden trả theo thứ tự khung model, từ vị trí prompt cuối. | Tập trung quy tắc shift tại module này. So với incremental cache trên checkpoint thật ở B1. Mở rộng padding và loss theo task khi có dữ liệu căn chỉnh. B2 phụ thuộc kết quả xác minh objective. |
+
+Đơn vị so sánh ở M2/M3 là cùng checkpoint Haru-VI, cùng clip, noise và seed với hai adapter enhancement dùng đúng cùng seam. Ghi mỗi lượt thành artifact có pin code/model/dataset và metrics. So audio-only enhancement với AV enhancement để đo đóng góp của video. Output enhancement được đánh giá riêng với chất lượng hội thoại và ngắt lời.
