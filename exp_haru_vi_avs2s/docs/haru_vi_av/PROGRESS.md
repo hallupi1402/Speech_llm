@@ -7,7 +7,7 @@ Ngày 06/12/2026, phạm vi đã chốt là đợt đầu theo mục 12, dùng V
 | M0 audit | Đã truy vết PCM → VibeVoice → embedding ba stream → Qwen → text/MeanFlow → PCM và feedback. Đã xác định pin code, model và tài liệu upstream. Replay nay giữ model frame 0, gửi cả user frame cuối và ghi token, seed, p95 bước. Chưa chạy lại baseline English/VI. |
 | M1 codec smoke | CLI local và adapter Modal chạy chung module codec. L4 đã tái tạo một WAV QA tổng hợp với snapshot đã ghim. VIVOS chính thức chưa tải thành công do Zenodo trả HTTP 504. Chưa chấm gate M1. |
 | A0 AV1 | `research/av1_smoke.py` đọc header thành công. Đã thử chạy clip CPU, dừng tại import `transformers`. Chưa đo shape, tốc độ, WER và peak memory encoder. |
-| B1 draft | `research/haru_training.py` thêm full-sequence forward có gradient. Test toy xác nhận shift, mask, gradient và perturbation. Còn parity checkpoint thật và xác minh B2. |
+| B1 smoke test | `research/haru_training.py` có full-sequence forward và phép so với cached inference. `run_b1_text_step` chỉ cập nhật `user_audio_proj` nếu parity đạt. Test CPU xác nhận shift, mask, gradient, perturbation và parity trên model giả. |
 
 ## Chạy lại kiểm tra CPU
 
@@ -80,4 +80,16 @@ Mốc dự trù cho một lượt 10 phút là khoảng 0,124 USD tiền L4 ho�
 
 ## Gate còn mở
 
-M0 cần replay English/VI với pin trên và thử lời chen trực tiếp. M1 đã có snapshot và kết quả pilot kỹ thuật, còn thiếu VIVOS và điểm intelligibility/CER. A0 cần môi trường AV riêng để chạy clip thật và so transcript. B1 cần kiểm tra incremental/full sequence trên checkpoint. Hai lần gọi Modal chỉ dành cho pilot codec tổng hợp theo phê duyệt. Các lượt mới cần phạm vi dữ liệu và ngân sách tương ứng.
+M0 cần replay English/VI với pin trên và thử lời chen trực tiếp. M1 đã có snapshot và kết quả pilot kỹ thuật, còn thiếu VIVOS và điểm intelligibility/CER. A0 cần môi trường AV riêng để chạy clip thật và so transcript. B1 BF16 trượt ở logits và cosine theo khung. Lượt chẩn đoán cho thấy bật cache khi giữ nguyên độ dài đầu vào cho kết quả hidden giống nhau. Sai khác xuất hiện khi đổi cách tính embedding và chia chuỗi. Hai lượt đều dừng trước optimizer. Số đo lần chẩn đoán nằm tại `artifacts/b1-parity-diagnostic/metrics.json`.
+
+## Lệnh tái lập smoke test B1
+
+Cùng một mẫu QA tổng hợp 38 khung được mã hóa bằng codec ghim revision. Hai forward dùng chung prompt, nhãn text, raw latent và mask. Nếu parity đạt, Text CE chấm EOP và token lời đáp, rồi SGD cập nhật toàn bộ `user_audio_proj` đúng một lần. Job ghi số tham số thay đổi và so loss trước và sau nạp lại projector. Nhãn của lượt này dựa trên onset lời đáp đã biết, dùng để xác minh trainer.
+
+```bash
+HARU_GIT_REF=69442f20726c72d72c43e8ed09328dfe2aec1772 \
+  timeout --signal=INT 12m modal run -m research.modal_inference::run_b1_text_step \
+  --sample-dir results/qa-smoke --output-dir artifacts/b1-text-l4
+```
+
+Đối chứng `--fp32-lm` chuyển Qwen, text head và hai projector sang FP32, tắt TF32, giữ codec ở dtype checkpoint và giữ ngưỡng parity cũ. Lượt này kiểm tra giả thuyết sai số số học. Kết quả FP32 nếu đạt chỉ xác nhận đường train FP32. Sức chứa L4 ở FP32 chưa đo.

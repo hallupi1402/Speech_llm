@@ -8,7 +8,7 @@ import wave
 import torch
 
 from research.codec_smoke import load_manifest, reconstruct
-from research.haru_training import teacher_forced_hidden
+from research.haru_training import teacher_forced_hidden, teacher_forcing_parity
 from research.vivos_manifest import iter_records
 
 
@@ -68,6 +68,7 @@ class HaruSmokeTests(unittest.TestCase):
     def test_teacher_forcing_masks_gradient_and_frame_shift(self):
         class Model:
             config = SimpleNamespace(latent_dim=1)
+            dtype = torch.float32
 
             def embed(self, text, model, user, model_mask, user_mask):
                 return text[..., None] + model * model_mask[..., None] + user * user_mask[..., None]
@@ -75,6 +76,17 @@ class HaruSmokeTests(unittest.TestCase):
             def lm(self, *, inputs_embeds, use_cache):
                 assert use_cache is False
                 return SimpleNamespace(last_hidden_state=inputs_embeds.cumsum(dim=1))
+
+            def new_cache(self):
+                return {"sum": 0.0}
+
+            def __call__(self, embeddings, cache):
+                hidden = embeddings.cumsum(dim=1) + cache["sum"]
+                cache["sum"] = hidden[:, -1:]
+                return hidden
+
+            def logits(self, hidden):
+                return torch.cat((hidden, -hidden), dim=-1)
 
         model = Model()
         prompt = torch.tensor([[[2.0], [3.0]]])
@@ -98,3 +110,13 @@ class HaruSmokeTests(unittest.TestCase):
             reply_mask[:, :1], user_mask[:, :1],
         )
         torch.testing.assert_close(single, hidden[:, :1])
+        parity = teacher_forcing_parity(
+            model, prompt, text, reply, user, reply_mask, user_mask, slice(1, 3),
+        )
+        self.assertTrue(parity["passed"])
+        self.assertEqual(parity["hidden_relative_rms"], 0)
+        model.new_cache = lambda: {"sum": 20.0}
+        mismatch = teacher_forcing_parity(
+            model, prompt, text, reply, user, reply_mask, user_mask, slice(1, 3),
+        )
+        self.assertFalse(mismatch["passed"])

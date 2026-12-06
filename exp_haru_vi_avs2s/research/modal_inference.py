@@ -208,9 +208,8 @@ def evaluate(
 QA_SYSTEM_PROMPT = "Haru trò chuyện bằng tiếng Việt."
 
 
-def qa_text_loss(model, sample, latents):
+def qa_text_labels(model, sample):
     import torch
-    from haru.prompt import system_prompt_ids
 
     cfg, device = model.config, model.device
     count = sample["num_frames"]
@@ -225,16 +224,24 @@ def qa_text_loss(model, sample, latents):
     tokens = torch.full((1, count), cfg.pad_token_id, device=device)
     tokens[0, start - 1] = cfg.eop_token_id
     tokens[0, start : start + len(reply_ids)] = torch.tensor(reply_ids, device=device)
+    return tokens, slice(start - 1, start + len(reply_ids))
+
+
+def qa_text_loss(model, sample, latents):
+    import torch
+    from haru.prompt import system_prompt_ids
+
+    tokens, supervised = qa_text_labels(model, sample)
     prompt = torch.tensor(
-        [system_prompt_ids(model.tokenizer, QA_SYSTEM_PROMPT)], device=device
+        [system_prompt_ids(model.tokenizer, QA_SYSTEM_PROMPT)], device=model.device
     )
 
     dialogue = model.embed(tokens[:, :-1], latents["reply"][:, :-1], latents["user"][:, :-1])
     inputs = torch.cat((model.embed(prompt), dialogue), dim=1)
     hidden = model.lm(inputs_embeds=inputs, use_cache=False).last_hidden_state
     # A position predicts the following frame, starting with EOP.
-    first = prompt.shape[1] + start - 2
-    targets = tokens[:, start - 1 : start + len(reply_ids)]
+    first = prompt.shape[1] + supervised.start - 1
+    targets = tokens[:, supervised]
     logits = model.logits(hidden[:, first : first + targets.shape[1]])
     return torch.nn.functional.cross_entropy(logits[0], targets[0])
 
@@ -448,6 +455,33 @@ def main(
     print(f"Saved {len(artifacts)} artifacts to {output.resolve()}")
 
 
+def cached_haru_checkpoint(*, tokenizer=False):
+    from huggingface_hub.constants import HF_HUB_CACHE
+
+    checkpoint = Path(HF_HUB_CACHE) / f"models--{MODEL_ID.replace('/', '--')}" / "snapshots" / HARU_4B_REVISION
+    required = ["config.json", "model.safetensors"]
+    if tokenizer:
+        required.append("tokenizer.json")
+    for name in required:
+        if not (checkpoint / name).is_file():
+            raise FileNotFoundError(f"Cached Haru checkpoint is missing {checkpoint / name}")
+    return checkpoint
+
+
+def haru_runtime():
+    from importlib.metadata import version
+
+    return {
+        "haru_commit": subprocess.check_output(
+            ["git", "-C", "/opt/Haru", "rev-parse", "HEAD"], text=True,
+        ).strip(),
+        "packages": {name: version(name) for name in (
+            "haru-speech", "huggingface-hub", "torch", "transformers", "numpy", "scipy",
+            "soundfile", "safetensors",
+        )},
+    }
+
+
 @app.function(
     image=image.add_local_file(Path(__file__).with_name("codec_smoke.py"), "/root/codec_smoke.py"),
     gpu="L4",
@@ -459,28 +493,13 @@ def main(
     volumes={"/cache": cache},
 )
 def codec_probe(samples):
-    from importlib.metadata import version
-
     from codec_smoke import run_codec_smoke
-    from huggingface_hub.constants import HF_HUB_CACHE
 
-    checkpoint = Path(HF_HUB_CACHE) / f"models--{MODEL_ID.replace('/', '--')}" / "snapshots" / HARU_4B_REVISION
-    for name in ("config.json", "model.safetensors"):
-        if not (checkpoint / name).is_file():
-            raise FileNotFoundError(f"Cached Haru checkpoint is missing {checkpoint / name}")
+    checkpoint = cached_haru_checkpoint()
     with tempfile.TemporaryDirectory() as tmp:
         output = Path(tmp) / "codec"
         run_codec_smoke(checkpoint, HARU_4B_REVISION, samples, output, device="cuda")
-        runtime = {
-            "haru_commit": subprocess.check_output(
-                ["git", "-C", "/opt/Haru", "rev-parse", "HEAD"], text=True,
-            ).strip(),
-            "packages": {name: version(name) for name in (
-                "haru-speech", "huggingface-hub", "torch", "transformers", "numpy", "scipy",
-                "soundfile", "safetensors",
-            )},
-        }
-        (output / "runtime.json").write_text(json.dumps(runtime, indent=2) + "\n")
+        (output / "runtime.json").write_text(json.dumps(haru_runtime(), indent=2) + "\n")
         return {path.relative_to(output).as_posix(): path.read_bytes() for path in output.rglob("*") if path.is_file()}
 
 
@@ -511,3 +530,148 @@ def run_codec(manifest: str, output_dir: str, max_samples: int = 1):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
     print(f"Saved {len(artifacts)} artifacts to {output.resolve()}")
+
+
+@app.function(
+    image=image.add_local_file(Path(__file__).with_name("haru_training.py"), "/root/haru_training.py"),
+    gpu="L4",
+    timeout=600,
+    cpu=2,
+    memory=32_768,
+    max_containers=1,
+    single_use_containers=True,
+    volumes={"/cache": cache},
+)
+def b1_text_probe(sample, tracks, fp32_lm=False):
+    import hashlib
+
+    import numpy as np
+    import torch
+    from haru.audio import decode_audio
+    from haru.models import load_model
+    from haru.prompt import build_prompt
+    from haru_training import teacher_forced_hidden, teacher_forcing_parity
+    from safetensors.torch import load, save
+
+    seed = 1234
+    torch.manual_seed(seed)
+    started = time.perf_counter()
+    model = load_model(cached_haru_checkpoint(tokenizer=True), device="cuda")
+    model.eval().requires_grad_(False)
+    cfg = model.config
+    if (sample["sample_rate_hz"], sample["frame_samples"]) != (cfg.sample_rate, cfg.frame_samples):
+        raise ValueError("Sample grid does not match Haru checkpoint")
+    audio = np.stack([decode_audio(tracks[role], cfg.sample_rate) for role in ("user", "reply")])
+    count = sample["num_frames"]
+    if audio.shape != (2, count * cfg.frame_samples) or not np.isfinite(audio).all():
+        raise ValueError(f"Invalid training audio shape or values: {audio.shape}")
+    with torch.no_grad():
+        raw = model.codec.encode(torch.from_numpy(audio).to(model.device))
+        if raw.shape != (2, count, cfg.latent_dim) or not torch.isfinite(raw).all():
+            raise ValueError(f"Invalid training latents: {raw.shape}")
+        prompt = build_prompt(cfg, model.codec, model.tokenizer, QA_SYSTEM_PROMPT)
+        if fp32_lm:
+            torch.set_float32_matmul_precision("highest")
+            torch.backends.cudnn.allow_tf32 = False
+            model.lm.float()
+            model.model_audio_proj.float()
+            model.user_audio_proj.float()
+            if model.lm_head is not None:
+                model.lm_head.float()
+        prompt_embeddings = model.embed(
+            prompt.tokens[None], prompt.model_latents[None], prompt.user_latents[None],
+            prompt.model_mask[None], prompt.user_mask[None],
+        )
+        tokens, supervised = qa_text_labels(model, sample)
+        present = torch.ones_like(tokens, dtype=torch.bool)
+    inputs = (prompt_embeddings, tokens, raw[1:], raw[:1], present, present)
+    metrics = {
+        **haru_runtime(),
+        "model": MODEL_ID,
+        "hf_revision": HARU_4B_REVISION,
+        "seed": seed,
+        "gpu": torch.cuda.get_device_name(),
+        "dtype": str(model.dtype),
+        "codec_dtype": str(model.codec.dtype),
+        "precision_control": "fp32_without_tf32" if fp32_lm else "checkpoint_dtype",
+        "frames": count,
+        "prompt_frames": prompt.length,
+        "supervised_labels": supervised.stop - supervised.start,
+        "sample_sha256": {
+            "metadata": hashlib.sha256(json.dumps(sample, sort_keys=True).encode()).hexdigest(),
+            **{role: hashlib.sha256(data).hexdigest() for role, data in tracks.items()},
+        },
+        "label_policy": "synthetic QA reply tokens from known onset, preceded by EOP",
+        "optimizer_steps": 0,
+    }
+    torch.cuda.reset_peak_memory_stats()
+    metrics["parity"] = teacher_forcing_parity(model, *inputs, supervised)
+    print(json.dumps({"event": "b1_parity", **metrics["parity"]}), flush=True)
+    if not metrics["parity"]["passed"]:
+        metrics["elapsed_seconds"] = time.perf_counter() - started
+        metrics["peak_cuda_allocated_mib"] = torch.cuda.max_memory_allocated() / 2**20
+        return metrics, None
+
+    projector = model.user_audio_proj.requires_grad_(True)
+    parameters = list(projector.parameters())
+    lr = 0.005
+    optimizer = torch.optim.SGD(parameters, lr=lr)
+    original = {name: value.detach().clone() for name, value in projector.state_dict().items()}
+
+    def loss():
+        logits = model.logits(teacher_forced_hidden(model, *inputs)[:, supervised])
+        return torch.nn.functional.cross_entropy(logits[0], tokens[0, supervised])
+
+    before = loss()
+    if not torch.isfinite(before):
+        raise RuntimeError("Non-finite Text CE before optimizer step")
+    before.backward()
+    grad_norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=True)
+    if not float(grad_norm):
+        raise RuntimeError("User audio projector received zero gradient")
+    optimizer.step()
+    with torch.no_grad():
+        after = loss()
+        state = projector.state_dict()
+        changed = sum(int((value != original[name]).sum()) for name, value in state.items())
+        if not torch.isfinite(after) or not changed:
+            raise RuntimeError("Expected a finite loss and changed projection weights after SGD")
+        weights = save({name: value.cpu().contiguous() for name, value in state.items()})
+        projector.load_state_dict(original, strict=True)
+        projector.load_state_dict(load(weights), strict=True)
+        reloaded = loss()
+        torch.testing.assert_close(reloaded, after)
+    metrics.update(
+        optimizer_steps=1, learning_rate=lr, grad_norm_before_clip=float(grad_norm),
+        loss_before=float(before.detach()), loss_after=float(after),
+        loss_after_reload=float(reloaded), changed_values=changed,
+        trainable_values=sum(param.numel() for param in parameters),
+        trainable_names=[f"user_audio_proj.{name}" for name, _ in projector.named_parameters()],
+        elapsed_seconds=time.perf_counter() - started,
+        peak_cuda_allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
+    )
+    return metrics, weights
+
+
+@app.local_entrypoint()
+def run_b1_text_step(sample_dir: str, output_dir: str, fp32_lm: bool = False):
+    if not re.fullmatch(r"[0-9a-f]{40}", HARU_GIT_REF):
+        raise SystemExit("Set HARU_GIT_REF to the full audited Haru commit")
+    source, output = Path(sample_dir), Path(output_dir)
+    if output.exists():
+        raise SystemExit(f"Output directory already exists: {output}")
+    sample = json.loads((source / "sample.json").read_text(encoding="utf-8"))
+    tracks = {role: (source / f"{role}.wav").read_bytes() for role in ("user", "reply")}
+    print(json.dumps({
+        "sample": str(source), "upload_audio_bytes": sum(map(len, tracks.values())),
+        "gpu": "L4", "timeout_seconds": 600, "max_optimizer_steps": 1,
+        "fp32_lm": fp32_lm,
+    }), flush=True)
+    metrics, weights = b1_text_probe.remote(sample, tracks, fp32_lm)
+    output.mkdir(parents=True, exist_ok=False)
+    (output / "metrics.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n")
+    if weights is not None:
+        (output / "user_audio_proj.safetensors").write_bytes(weights)
+    print(json.dumps(metrics, indent=2))
+    if not metrics["parity"]["passed"]:
+        raise SystemExit("B1 parity failed. Metrics saved. Optimizer was not run.")
