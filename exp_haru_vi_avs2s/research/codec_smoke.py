@@ -6,9 +6,6 @@ import math
 import time
 from pathlib import Path
 
-import torch
-
-
 def load_manifest(path, max_samples):
     if max_samples < 1:
         raise ValueError("max_samples must be positive")
@@ -44,7 +41,13 @@ def load_manifest(path, max_samples):
     return rows[:max_samples]
 
 
+def read_samples(manifest, max_samples):
+    rows = load_manifest(manifest, max_samples)
+    return [(row, (manifest.parent / row["audio_path"]).read_bytes()) for row in rows]
+
+
 def load_codec(checkpoint, device):
+    import torch
     from haru.config import HaruConfig
     from haru.models.loaders import weight_files
     from haru.models.vibevoice_codec import VibeVoiceCodec
@@ -66,8 +69,9 @@ def load_codec(checkpoint, device):
     return config, codec, normalization["latent_bias"], normalization["latent_scale"]
 
 
-@torch.inference_mode()
 def reconstruct(codec, stream, audio, frame_samples, latent_dim, bias, scale):
+    import torch
+
     if audio.ndim != 1 or not audio.numel() or not torch.isfinite(audio).all():
         raise ValueError("Expected nonempty, finite mono audio")
     original_samples = audio.numel()
@@ -112,6 +116,52 @@ def reconstruct(codec, stream, audio, frame_samples, latent_dim, bias, scale):
     }
 
 
+def run_codec_smoke(checkpoint, revision, samples, output_dir, *, seed=1234, device="cpu"):
+    """Reconstruct validated manifest samples and write the same artifacts on local and Modal runs."""
+    import torch
+    from haru.audio import decode_audio, save_audio
+    from haru.models.vibevoice_codec import open_stream
+
+    torch.manual_seed(seed)
+    device = torch.device(device)
+    if device.type == "cuda" and not torch.cuda.is_bf16_supported():
+        raise ValueError("Use a CUDA device with BF16 support for the original checkpoint")
+    config, codec, bias, scale = load_codec(checkpoint, device)
+    stream = open_stream(codec, backend="torch")
+    output_dir.mkdir(parents=True, exist_ok=False)
+    summary = {
+        "checkpoint_revision": revision, "device": str(device),
+        "dtype": str(codec.dtype), "torch": torch.__version__, "seed": seed,
+        "sample_rate": config.sample_rate, "frame_samples": config.frame_samples,
+        "latent_domain": "raw encoder mean; normalization used for diagnostics only", "samples": [],
+    }
+    for row, audio_bytes in samples:
+        audio = decode_audio(audio_bytes, sample_rate=config.sample_rate)
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+            torch.cuda.synchronize(device)
+        start = time.perf_counter()
+        with torch.inference_mode():
+            offline, streamed, metrics = reconstruct(
+                codec, stream, torch.from_numpy(audio).to(device), config.frame_samples,
+                config.latent_dim, bias, scale,
+            )
+        metrics["seconds"] = time.perf_counter() - start
+        metrics["rtf_offline_plus_streaming"] = metrics["seconds"] / (len(audio) / config.sample_rate)
+        if device.type == "cuda":
+            metrics["peak_cuda_allocated_mib"] = torch.cuda.max_memory_allocated(device) / 2**20
+        output = output_dir / row["sample_id"]
+        output.mkdir()
+        save_audio(output / "input.wav", audio, config.sample_rate)
+        save_audio(output / "offline.wav", offline.cpu().numpy(), config.sample_rate)
+        save_audio(output / "stream.wav", streamed.cpu().numpy(), config.sample_rate)
+        result = {**row, **metrics}
+        summary["samples"].append(result)
+        (output / "metrics.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        print(json.dumps({"sample_id": row["sample_id"], **metrics}), flush=True)
+    (output_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -123,55 +173,17 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    rows = load_manifest(args.manifest, args.max_samples)
-    inputs = [args.manifest.parent / row["audio_path"] for row in rows]
-    for path in inputs:
-        if not path.is_file():
-            raise FileNotFoundError(path)
+    samples = read_samples(args.manifest, args.max_samples)
     if args.dry_run:
-        print(json.dumps({"samples": [row["sample_id"] for row in rows], "checkpoint": str(args.checkpoint)}))
+        print(json.dumps({
+            "samples": [row["sample_id"] for row, _ in samples],
+            "checkpoint": str(args.checkpoint),
+        }))
         return
-
-    from haru.audio import load_audio, save_audio
-    from haru.models.vibevoice_codec import open_stream
-
-    torch.manual_seed(args.seed)
-    device = torch.device(args.device)
-    if device.type == "cuda" and not torch.cuda.is_bf16_supported():
-        raise ValueError("Use a CUDA device with BF16 support for the original checkpoint")
-    config, codec, bias, scale = load_codec(args.checkpoint, device)
-    stream = open_stream(codec, backend="torch")
-    args.output_dir.mkdir(parents=True, exist_ok=False)
-    summary = {
-        "checkpoint_revision": args.checkpoint_revision, "device": str(device),
-        "dtype": str(codec.dtype), "torch": torch.__version__, "seed": args.seed,
-        "sample_rate": config.sample_rate, "frame_samples": config.frame_samples,
-        "latent_domain": "raw encoder mean; normalization used for diagnostics only", "samples": [],
-    }
-    for row, path in zip(rows, inputs, strict=True):
-        audio = load_audio(path, sample_rate=config.sample_rate)
-        if device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(device)
-            torch.cuda.synchronize(device)
-        start = time.perf_counter()
-        offline, streamed, metrics = reconstruct(
-            codec, stream, torch.from_numpy(audio).to(device), config.frame_samples,
-            config.latent_dim, bias, scale,
-        )
-        metrics["seconds"] = time.perf_counter() - start
-        metrics["rtf_offline_plus_streaming"] = metrics["seconds"] / (len(audio) / config.sample_rate)
-        if device.type == "cuda":
-            metrics["peak_cuda_allocated_mib"] = torch.cuda.max_memory_allocated(device) / 2**20
-        output = args.output_dir / row["sample_id"]
-        output.mkdir()
-        save_audio(output / "input.wav", audio, config.sample_rate)
-        save_audio(output / "offline.wav", offline.cpu().numpy(), config.sample_rate)
-        save_audio(output / "stream.wav", streamed.cpu().numpy(), config.sample_rate)
-        result = {**row, **metrics}
-        summary["samples"].append(result)
-        (output / "metrics.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-        print(json.dumps({"sample_id": row["sample_id"], **metrics}), flush=True)
-    (args.output_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+    run_codec_smoke(
+        args.checkpoint, args.checkpoint_revision, samples, args.output_dir,
+        seed=args.seed, device=args.device,
+    )
 
 
 if __name__ == "__main__":

@@ -75,9 +75,11 @@ def run_clip(args, metadata):
         if not torch.isfinite(features).all():
             raise ValueError("Non-finite AV1 features")
         seconds = time.perf_counter() - started
-        decode = get_beam_search_decoder(model, tokenizer.token_list)
-        ids = list(map(int, decode(features[0])[0].yseq[1:]))
-        prediction = tokenizer.post_process(torch.tensor(ids)).replace("<eos>", "").strip()
+        decode = get_beam_search_decoder(model, tokenizer.token_list).eval().to(device)
+        hypotheses = decode(features[0])
+        prediction = ""
+        if hypotheses:
+            prediction = tokenizer.post_process(hypotheses[0].yseq[1:].cpu()).replace("<eos>", "").strip()
     metrics = {
         "feature_shape": list(features.shape), "dtype": str(features.dtype),
         "audio_input_shape": list(batch["audios"].shape), "video_input_shape": list(batch["videos"].shape),
