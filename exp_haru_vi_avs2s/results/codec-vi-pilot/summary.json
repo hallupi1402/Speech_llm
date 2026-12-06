@@ -1,0 +1,32 @@
+{
+  "model": "higurashi-ai/Haru-4B",
+  "hf_revision": "default",
+  "gpu": "NVIDIA L4",
+  "runtime_dtype": "torch.bfloat16",
+  "cases": {
+    "t1_0001-00010": {
+      "duration_seconds": 3.74,
+      "latency_seconds": 1.7897,
+      "rtf": 0.4785,
+      "snr_db": 10.371,
+      "peak_vram_mib": 10313.3,
+      "note": "VibeVoice codec encode/decode using latent means; no Haru language-model inference."
+    },
+    "t1_utt000000042": {
+      "duration_seconds": 2.4,
+      "latency_seconds": 0.0445,
+      "rtf": 0.0185,
+      "snr_db": 11.183,
+      "peak_vram_mib": 10277.7,
+      "note": "VibeVoice codec encode/decode using latent means; no Haru language-model inference."
+    },
+    "voice_reference_vi": {
+      "duration_seconds": 8.709,
+      "latency_seconds": 0.0836,
+      "rtf": 0.0096,
+      "snr_db": 5.516,
+      "peak_vram_mib": 10502.5,
+      "note": "VibeVoice codec encode/decode using latent means; no Haru language-model inference."
+    }
+  }
+}

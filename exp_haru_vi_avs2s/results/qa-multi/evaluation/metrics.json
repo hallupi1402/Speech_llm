@@ -1,0 +1,27 @@
+{
+  "gpu": "NVIDIA L4",
+  "epochs": 4,
+  "heldout": {
+    "04": {
+      "question": "Tôi hẹn lúc bốn giờ. Tôi hẹn lúc mấy giờ?",
+      "expected_reply": "Bạn hẹn lúc bốn giờ.",
+      "base": "Rõ bôn,  vâng vế,  sâp,  không.",
+      "updated": "Rosal đã được  nhiều  lần rồi,  đã được biết nhiều thứ,  rồi thì  hết là."
+    },
+    "08": {
+      "question": "Tôi hẹn lúc tám giờ. Tôi hẹn lúc mấy giờ?",
+      "expected_reply": "Bạn hẹn lúc tám giờ.",
+      "base": "Thíng cảm giác  được rồi,  tâm của mình bị  răn,  vậy, rồi, nên nên  đi rồi, mà lại.",
+      "updated": "Thức với  bạn,  bạn sẽ thấy một cái cảm xúc,  khi  bạn nghe những  âm thanh,  và"
+    }
+  },
+  "train_loss_before": 7.326447248458862,
+  "train_loss_by_epoch": [
+    4.837151765823364,
+    3.839454472064972,
+    3.4079986214637756,
+    3.094516098499298
+  ],
+  "changed_values": 2537,
+  "peak_vram_mib": 10735.6
+}

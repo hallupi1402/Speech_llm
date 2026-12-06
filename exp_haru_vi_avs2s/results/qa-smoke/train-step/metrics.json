@@ -1,0 +1,11 @@
+{
+  "loss_before": 6.127152442932129,
+  "loss_after": 5.369540214538574,
+  "gradient_norm": 7.724234104156494,
+  "changed_values": 2420,
+  "trainable_values": 2560,
+  "labels": 7,
+  "peak_vram_mib": 10735.6,
+  "gpu": "NVIDIA L4",
+  "parameter": "user_audio_proj.fc2.bias"
+}

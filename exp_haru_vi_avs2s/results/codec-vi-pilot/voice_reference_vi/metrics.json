@@ -1,0 +1,8 @@
+{
+  "duration_seconds": 8.709,
+  "latency_seconds": 0.0836,
+  "rtf": 0.0096,
+  "snr_db": 5.516,
+  "peak_vram_mib": 10502.5,
+  "note": "VibeVoice codec encode/decode using latent means; no Haru language-model inference."
+}

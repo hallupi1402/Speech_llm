@@ -1,0 +1,17 @@
+{
+  "sample_rate_hz": 24000,
+  "frame_samples": 3200,
+  "num_frames": 38,
+  "user": {
+    "wav": "user.wav",
+    "text": "Tôi hẹn lúc chín giờ. Tôi hẹn lúc mấy giờ?",
+    "start_sample": 0,
+    "end_sample": 69638
+  },
+  "reply": {
+    "wav": "reply.wav",
+    "text": "Bạn hẹn lúc chín giờ.",
+    "start_sample": 83200,
+    "end_sample": 118990
+  }
+}
