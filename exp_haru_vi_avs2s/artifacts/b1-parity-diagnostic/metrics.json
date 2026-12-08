@@ -1,0 +1,49 @@
+{
+  "haru_commit": "69442f20726c72d72c43e8ed09328dfe2aec1772",
+  "packages": {
+    "haru-speech": "0.2.0",
+    "huggingface-hub": "2.6.0",
+    "torch": "2.15.0",
+    "transformers": "5.26.0",
+    "numpy": "2.4.6",
+    "scipy": "1.17.1",
+    "soundfile": "0.14.0",
+    "safetensors": "0.8.0"
+  },
+  "model": "higurashi-ai/Haru-4B",
+  "hf_revision": "8d6e83bcd3701a76fc27a764965665da1df7da78",
+  "seed": 1234,
+  "gpu": "NVIDIA L4",
+  "dtype": "torch.bfloat16",
+  "frames": 38,
+  "prompt_frames": 13,
+  "supervised_labels": 7,
+  "sample_sha256": {
+    "metadata": "7fb54d42083d1787b60f9a27c2d04c89ff97c9afd29197db5c5d03199185a802",
+    "user": "33c9a6a01c8ba04da9813d025100d7d434e0d0d29bd3d189d1d377006bbecb4c",
+    "reply": "06c3d239d7394b12c875b9938dc1176dedda87c04823659849d8221f7c557b2d"
+  },
+  "label_policy": "synthetic QA reply tokens from known onset, preceded by EOP",
+  "optimizer_steps": 0,
+  "parity": {
+    "hidden_relative_rms": 0.07147665321826935,
+    "supervised_logits_relative_rms": 0.20256252586841583,
+    "hidden_frame_min_cosine": 0.9693398475646973,
+    "supervised_top1_agreement": 0.7142857313156128,
+    "max_relative_rms": 0.08,
+    "min_hidden_cosine": 0.99,
+    "passed": false,
+    "diagnostic": {
+      "batched_vs_frame_embeddings_relative_rms": 0.0012165491934865713,
+      "cached_hidden_effect_of_batched_embeddings_relative_rms": 0.06864168494939804,
+      "dense_vs_whole_cached_relative_rms": 0.0,
+      "dense_vs_cached_chunk_relative_rms": 0.025061121210455894,
+      "cached_chunk_vs_cached_frames_relative_rms": 0.019847432151436806,
+      "first_frame_relative_rms": 0.16844475269317627,
+      "worst_frame": 28,
+      "worst_frame_relative_rms": 0.25727418065071106
+    }
+  },
+  "elapsed_seconds": 17.832715886,
+  "peak_cuda_allocated_mib": 10302.5791015625
+}
