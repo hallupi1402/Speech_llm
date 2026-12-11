@@ -211,7 +211,7 @@ class Recognizer(nn.Module):
             )
             predictions = []
             for index in range(memory.shape[0]):
-                hypotheses = beam(memory[index], maxlenratio=-3)
+                hypotheses = beam(memory[index])
                 tokens = hypotheses[0].yseq[1:].cpu() if hypotheses else torch.empty(0, dtype=torch.long)
                 predictions.append(tokenizer.post_process(tokens).replace("<eos>", "").strip())
             return predictions

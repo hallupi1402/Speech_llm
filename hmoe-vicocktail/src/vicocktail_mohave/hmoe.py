@@ -56,7 +56,8 @@ class HierarchicalMoE(nn.Module):
         for index, expert in enumerate(experts):
             rows = (choices == index).nonzero(as_tuple=True)[0]
             if rows.numel():
-                output.index_copy_(0, rows, expert(tokens.index_select(0, rows)))
+                values = expert(tokens.index_select(0, rows)).to(output.dtype)
+                output.index_copy_(0, rows, values)
         return output
 
     def _losses(

@@ -108,7 +108,14 @@ def train_job(
     timeout=6 * 60 * 60,
     volumes={str(PERSIST): VOLUME},
 )
-def evaluate_job(experiment: str, checkpoint: str, split: str = "all", video_off: bool = False):
+def evaluate_job(
+    experiment: str,
+    checkpoint: str,
+    split: str = "all",
+    video_off: bool = False,
+    limit: int | None = None,
+    show_examples: int = 0,
+):
     command = [
         sys.executable,
         "-m",
@@ -122,6 +129,10 @@ def evaluate_job(experiment: str, checkpoint: str, split: str = "all", video_off
     ]
     if video_off:
         command.append("--video-off")
+    if limit is not None:
+        command.extend(("--limit", str(limit)))
+    if show_examples:
+        command.extend(("--show-examples", str(show_examples)))
     subprocess.run(command, cwd=REMOTE, check=True)
 
 
@@ -142,5 +153,9 @@ def evaluate(
     split: str = "all",
     video_off: bool = False,
     gpu: str = "T4",
+    limit: int | None = None,
+    show_examples: int = 0,
 ):
-    evaluate_job.with_options(gpu=gpu).remote(experiment, checkpoint, split, video_off)
+    evaluate_job.with_options(gpu=gpu).remote(
+        experiment, checkpoint, split, video_off, limit, show_examples
+    )

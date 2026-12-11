@@ -8,12 +8,15 @@ import torch
 from torch.utils.data import DataLoader
 import yaml
 
-from .data import TEST_SPLITS, ViCocktailCollator, load_test_split
+from .data import TEST_SPLITS, ViCocktailCollator, load_test_split, load_train_validation
 from .model import Recognizer
 from .text import normalize_text
 
 
-def evaluate_split(model, rows, collator, tokenizer, device, beam_size: int, limit: int | None = None):
+def evaluate_split(
+    model, rows, collator, tokenizer, device, beam_size: int,
+    limit: int | None = None, show_examples: int = 0,
+):
     from jiwer import wer
 
     loader = DataLoader(rows, batch_size=1, collate_fn=collator)
@@ -26,7 +29,16 @@ def evaluate_split(model, rows, collator, tokenizer, device, beam_size: int, lim
             key: value.to(device) if isinstance(value, torch.Tensor) else value
             for key, value in row_batch.items()
         }
-        hypotheses.extend(model.transcribe(batch, tokenizer, beam_size))
+        predictions = model.transcribe(batch, tokenizer, beam_size)
+        for reference, prediction in zip(refs, predictions):
+            if index < show_examples:
+                print(
+                    f"example[{index}] ref_words={len(reference.split())} "
+                    f"hyp_words={len(prediction.split())} ref={reference!r} "
+                    f"hyp={prediction[:500]!r}",
+                    flush=True,
+                )
+        hypotheses.extend(predictions)
         references.extend(refs)
     if not references:
         raise ValueError("evaluation split produced no samples")
@@ -41,9 +53,10 @@ def main() -> None:
     parser.add_argument("--experiment", choices=("E1", "E2", "E3"), required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--config", type=Path, default=Path("configs/experiments.yaml"))
-    parser.add_argument("--split", choices=(*TEST_SPLITS, "all"), default="all")
+    parser.add_argument("--split", choices=(*TEST_SPLITS, "all", "validation"), default="all")
     parser.add_argument("--video-off", action="store_true", help="E4: evaluate an E3 checkpoint without video")
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--show-examples", type=int, default=0)
     args = parser.parse_args()
     if args.video_off and args.experiment != "E3":
         parser.error("--video-off is only valid for E3 checkpoints")
@@ -59,7 +72,8 @@ def main() -> None:
         str(tokenizer_root / Path(source["tokenizer_model"]).name),
         str(tokenizer_root / Path(source["tokenizer_units"]).name),
     )
-    collator = ViCocktailCollator(source_root, tokenizer_root, subset="test")
+    subset = "val" if args.split == "validation" else "test"
+    collator = ViCocktailCollator(source_root, tokenizer_root, subset=subset)
     model = Recognizer(
         args.experiment,
         config["experiments"][args.experiment],
@@ -77,7 +91,15 @@ def main() -> None:
     splits = TEST_SPLITS if args.split == "all" else (args.split,)
     results = {}
     for split in splits:
-        rows = load_test_split(source["dataset"], source["dataset_revision"], split)
+        if split == "validation":
+            _, rows = load_train_validation(
+                source["dataset"], source["dataset_revision"],
+                config["training"]["validation_samples"],
+                config["training"]["seed"],
+                config["training"]["shuffle_buffer"],
+            )
+        else:
+            rows = load_test_split(source["dataset"], source["dataset_revision"], split)
         if args.video_off:
             model.use_video = False
         results[split] = evaluate_split(
@@ -88,6 +110,7 @@ def main() -> None:
             device,
             config["training"]["beam_size"],
             args.limit,
+            args.show_examples,
         )
         print(f"{split}\tWER={results[split]:.4f}", flush=True)
     print(f"macro_average\tWER={sum(results.values()) / len(results):.4f}", flush=True)
