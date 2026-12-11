@@ -75,6 +75,8 @@ def train_job(
     max_steps: int | None = None,
     validation_eval_samples: int | None = None,
     run_group: str = "runs",
+    stop_at_step: int | None = None,
+    reset_optimizer_on_resume: bool = False,
 ):
     if experiment not in {"E1", "E2", "E3"}:
         raise ValueError("experiment must be E1, E2, or E3")
@@ -95,6 +97,10 @@ def train_job(
         command.extend(("--max-steps", str(max_steps)))
     if validation_eval_samples is not None:
         command.extend(("--validation-eval-samples", str(validation_eval_samples)))
+    if stop_at_step is not None:
+        command.extend(("--stop-at-step", str(stop_at_step)))
+    if reset_optimizer_on_resume:
+        command.append("--reset-optimizer-on-resume")
     try:
         subprocess.run(command, cwd=REMOTE, check=True)
     finally:
@@ -137,8 +143,17 @@ def evaluate_job(
 
 
 @APP.local_entrypoint(name="train")
-def train(experiment: str, gpu: str = "T4", resume: bool = False):
-    train_job.with_options(gpu=gpu).remote(experiment, resume)
+def train(
+    experiment: str,
+    gpu: str = "T4",
+    resume: bool = False,
+    max_steps: int | None = None,
+    stop_at_step: int | None = None,
+    reset_optimizer_on_resume: bool = False,
+):
+    train_job.with_options(gpu=gpu).remote(
+        experiment, resume, max_steps, None, "runs", stop_at_step, reset_optimizer_on_resume
+    )
 
 
 @APP.local_entrypoint(name="smoke")

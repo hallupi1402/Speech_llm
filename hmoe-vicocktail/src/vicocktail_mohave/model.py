@@ -14,8 +14,44 @@ from .hmoe import HierarchicalMoE
 class ModelOutput:
     loss: torch.Tensor
     token_loss: torch.Tensor
-    router_losses: torch.Tensor | None
+    router_losses: dict[str, torch.Tensor] | None
+    loss_components: dict[str, torch.Tensor]
     router_stats: list[dict[str, torch.Tensor]]
+
+
+def aggregate_router_losses(
+    layer_losses: list[dict[str, torch.Tensor]], reduction: str = "mean"
+) -> dict[str, torch.Tensor]:
+    if not layer_losses or reduction not in {"mean", "sum"}:
+        raise ValueError("layer losses must be non-empty and reduction must be mean or sum")
+    return {
+        key: getattr(torch.stack([loss[key] for loss in layer_losses]), reduction)(0)
+        for key in layer_losses[0]
+    }
+
+
+def compose_training_loss(
+    token_loss: torch.Tensor,
+    router_losses: dict[str, torch.Tensor] | None,
+    weights: dict[str, float],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    components = {"loss_ce": token_loss}
+    weighted_ce = weights["cross_entropy"] * token_loss
+    loss = weighted_ce
+    components["weighted_loss_ce"] = weighted_ce
+    if router_losses is not None:
+        components.update({f"loss_{key}": value for key, value in router_losses.items()})
+        components["loss_balance"] = router_losses["balance_audio"] + router_losses["balance_visual"]
+        components["loss_bias"] = router_losses["bias_audio"] + router_losses["bias_visual"]
+        components["loss_z"] = torch.stack(
+            [router_losses[f"z_{name}"] for name in ("inter", "audio", "visual")]
+        ).mean()
+        components["weighted_loss_balance"] = weights["load_balance"] * components["loss_balance"]
+        components["weighted_loss_bias"] = weights["load_biasing"] * components["loss_bias"]
+        components["weighted_loss_z"] = weights["router_z"] * components["loss_z"]
+        loss = loss + components["weighted_loss_balance"] + components["weighted_loss_bias"] + components["weighted_loss_z"]
+    components["loss_total"] = loss
+    return loss, components
 
 
 class Recognizer(nn.Module):
@@ -51,16 +87,30 @@ class Recognizer(nn.Module):
         self.use_hmoe = experiment_config["decoder_type"] == "hmoe"
         self.use_video = bool(experiment_config["use_video"])
         loss_weights = loss_weights or {}
-        self.loss_weights = (
-            loss_weights.get("load_balance", 0.01),
-            loss_weights.get("load_biasing", 0.01),
-            loss_weights.get("router_z", 0.001),
+        self.loss_weights = {
+            "cross_entropy": float(loss_weights.get("cross_entropy", 1.0)),
+            "load_balance": float(loss_weights.get("load_balance", 0.01)),
+            "load_biasing": float(loss_weights.get("load_biasing", 0.01)),
+            "router_z": float(loss_weights.get("router_z", 0.001)),
+        }
+        self.aux_loss_layer_reduction = experiment_config.get("aux_loss_layer_reduction", "mean")
+        if self.aux_loss_layer_reduction not in {"mean", "sum"}:
+            raise ValueError("aux_loss_layer_reduction must be mean or sum")
+        self.modality_dropout_probs = experiment_config.get(
+            "modality_dropout_probs", {"audio_only": 0.25, "visual_only": 0.25, "audio_visual": 0.5}
         )
+        if set(self.modality_dropout_probs) != {"audio_only", "visual_only", "audio_visual"}:
+            raise ValueError("modality_dropout_probs must define audio_only, visual_only, and audio_visual")
+        if any(value < 0 for value in self.modality_dropout_probs.values()) or abs(
+            sum(self.modality_dropout_probs.values()) - 1.0
+        ) > 1e-6:
+            raise ValueError("modality_dropout_probs must sum to 1")
         config = AVHubertAVSRConfig(
             odim=vocab_size,
             modality="av" if self.use_video else "audio",
             mtlalpha=0.0,
             lsm_weight=0.0,
+            transformer_length_normalized_loss=True,
             dlayers=decoder_layers,
             dheads=decoder_heads,
             dunits=decoder_hidden,
@@ -124,8 +174,13 @@ class Recognizer(nn.Module):
             return torch.tensor([True, False], dtype=torch.bool, device=device).expand(batch, -1)
         if not self.training or not self.modality_dropout:
             return torch.ones((batch, 2), dtype=torch.bool, device=device)
+        probs = self.modality_dropout_probs
         draw = torch.rand(batch, device=device)
-        return torch.stack((draw < 0.75, draw >= 0.25), dim=-1)
+        audio_only = draw < probs["audio_only"]
+        visual_only = (draw >= probs["audio_only"]) & (
+            draw < probs["audio_only"] + probs["visual_only"]
+        )
+        return torch.stack((~visual_only, ~audio_only), dim=-1)
 
     def forward(self, batch: dict[str, torch.Tensor]) -> ModelOutput:
         videos, audio, labels = batch["videos"], batch["audios"], batch["labels"]
@@ -148,6 +203,8 @@ class Recognizer(nn.Module):
 
             ys_in, ys_out = add_sos_eos(labels, self.sos, self.eos, self.ignore_id)
             valid_tokens = ys_out != self.ignore_id
+            if not valid_tokens.any():
+                raise ValueError("batch has no valid target tokens")
             decoder_mask = target_mask(ys_in, self.ignore_id)
             memory_mask = valid_source.unsqueeze(-2)
             if self.use_hmoe:
@@ -162,15 +219,21 @@ class Recognizer(nn.Module):
             token_loss = self.avsr.criterion(logits, ys_out)
             router_losses = None
             stats: list[dict[str, torch.Tensor]] = []
-            loss = token_loss
+            router_losses = None
             if self.use_hmoe:
                 layer_losses = [layer.last_losses for layer in self.hmoe_layers]
                 if any(value is None for value in layer_losses):
                     raise RuntimeError("H-MoE decoder did not produce router losses")
-                router_losses = torch.stack(layer_losses).mean(0)
-                loss = loss + router_losses @ loss.new_tensor(self.loss_weights)
+                router_losses = aggregate_router_losses(layer_losses, self.aux_loss_layer_reduction)
                 stats = [layer.last_stats for layer in self.hmoe_layers]
-            return ModelOutput(loss, token_loss, router_losses, stats)
+            loss, components = compose_training_loss(token_loss, router_losses, self.loss_weights)
+            components["modality_audio_only_ratio"] = ((~modalities[:, 1]) & modalities[:, 0]).float().mean()
+            components["modality_visual_only_ratio"] = ((~modalities[:, 0]) & modalities[:, 1]).float().mean()
+            components["modality_av_ratio"] = modalities.all(dim=1).float().mean()
+            if stats:
+                components["router_audio_group_weight"] = torch.stack([s["group_mean"][0] for s in stats]).mean()
+                components["router_visual_group_weight"] = torch.stack([s["group_mean"][1] for s in stats]).mean()
+            return ModelOutput(loss, token_loss, router_losses, components, stats)
         finally:
             encoder._active_modality_mask = None
             for layer in self.hmoe_layers:
@@ -213,6 +276,12 @@ class Recognizer(nn.Module):
             for index in range(memory.shape[0]):
                 hypotheses = beam(memory[index])
                 tokens = hypotheses[0].yseq[1:].cpu() if hypotheses else torch.empty(0, dtype=torch.long)
+                if hypotheses:
+                    print(
+                        f"[DEBUG-beam-12k] source_steps={memory.shape[1]} "
+                        f"decoded_tokens={len(tokens)} hit_maxlen={len(tokens) == memory.shape[1]}",
+                        flush=True,
+                    )
                 predictions.append(tokenizer.post_process(tokens).replace("<eos>", "").strip())
             return predictions
         finally:

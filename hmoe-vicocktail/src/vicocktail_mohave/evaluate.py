@@ -25,6 +25,7 @@ def evaluate_split(
         if limit is not None and index >= limit:
             break
         refs = row_batch.pop("transcripts")
+        sample_ids = row_batch.pop("sample_ids")
         batch = {
             key: value.to(device) if isinstance(value, torch.Tensor) else value
             for key, value in row_batch.items()
@@ -33,11 +34,15 @@ def evaluate_split(
         for reference, prediction in zip(refs, predictions):
             if index < show_examples:
                 print(
-                    f"example[{index}] ref_words={len(reference.split())} "
-                    f"hyp_words={len(prediction.split())} ref={reference!r} "
-                    f"hyp={prediction[:500]!r}",
+                    f"[DEBUG-pair-12k] index={index} sample_id={sample_ids[0]!r} "
+                    f"ref_words={len(reference.split())} "
+                    f"hyp_words={len(prediction.split())} ref={reference!r}",
                     flush=True,
                 )
+                label_ids = [int(token) for token in row_batch["labels"][0].tolist() if token >= 0]
+                print(f"[DEBUG-tokenizer-12k] round_trip={tokenizer.post_process(label_ids)!r}", flush=True)
+                for start in range(0, len(prediction), 300):
+                    print(f"example[{index}] hyp_part={prediction[start:start + 300]!r}", flush=True)
         hypotheses.extend(predictions)
         references.extend(refs)
     if not references:

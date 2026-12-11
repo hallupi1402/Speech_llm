@@ -21,6 +21,7 @@ training:
   eval_steps: 2000
   beam_size: 3
   loss_weights:
+    cross_entropy: 1.0
     load_balance: 0.01
     load_biasing: 0.01
     router_z: 0.001
@@ -34,7 +35,16 @@ experiments:
     use_audio: true
     use_video: true
     decoder_type: ffn
+    modality_dropout_probs:
+      audio_only: 0.25
+      visual_only: 0.25
+      audio_visual: 0.5
   E3:
     use_audio: true
     use_video: true
     decoder_type: hmoe
+    aux_loss_layer_reduction: mean
+    modality_dropout_probs:
+      audio_only: 0.25
+      visual_only: 0.25
+      audio_visual: 0.5

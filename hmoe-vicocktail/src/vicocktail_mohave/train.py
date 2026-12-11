@@ -40,6 +40,16 @@ def _save(path: Path, state: dict) -> None:
     temp.replace(path)
 
 
+def _truncate_metrics(path: Path, checkpoint_step: int) -> None:
+    if not path.is_file():
+        return
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    keep = [row for row in rows if int(row.get("step", -1)) <= checkpoint_step]
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text("".join(json.dumps(row) + "\n" for row in keep), encoding="utf-8")
+    temp.replace(path)
+
+
 def _checkpoint(model, optimizer, scheduler, step, best_wer, config):
     return {
         "model": model.state_dict(),
@@ -57,11 +67,15 @@ def _checkpoint(model, optimizer, scheduler, step, best_wer, config):
     }
 
 
-def _restore(path: Path, model, optimizer, scheduler):
+def _restore(path: Path, model, optimizer, scheduler, restore_optimizer: bool = True):
     state = torch.load(path, map_location="cpu", weights_only=False)
     model.load_state_dict(state["model"], strict=True)
-    optimizer.load_state_dict(state["optimizer"])
+    if restore_optimizer:
+        optimizer.load_state_dict(state["optimizer"])
     scheduler.load_state_dict(state["scheduler"])
+    if not restore_optimizer:
+        for group, lr in zip(optimizer.param_groups, scheduler.get_last_lr()):
+            group["lr"] = lr
     random.setstate(state["rng"]["python"])
     np.random.set_state(state["rng"]["numpy"])
     torch.set_rng_state(state["rng"]["torch"])
@@ -77,6 +91,8 @@ def train(
     resume: bool = False,
     max_steps: int | None = None,
     validation_eval_samples: int | None = None,
+    stop_at_step: int | None = None,
+    reset_optimizer_on_resume: bool = False,
 ) -> Path:
     if experiment not in {"E1", "E2", "E3"}:
         raise ValueError("experiment must be E1, E2, or E3")
@@ -90,6 +106,9 @@ def train(
         if validation_eval_samples < 1:
             raise ValueError("validation_eval_samples must be positive")
         training["validation_eval_samples"] = validation_eval_samples
+    if stop_at_step is not None and stop_at_step < 1:
+        raise ValueError("stop_at_step must be positive")
+    stop_at_step = min(stop_at_step or training["max_steps"], training["max_steps"])
     run_config = {**config, "experiment": experiment}
     _seed(training["seed"])
     root = Path(__file__).resolve().parents[2]
@@ -147,21 +166,30 @@ def train(
     if resume:
         if not latest.is_file():
             raise FileNotFoundError(f"cannot resume; checkpoint missing: {latest}")
-        step, best_wer = _restore(latest, model, optimizer, scheduler)
+        step, best_wer = _restore(
+            latest, model, optimizer, scheduler,
+            restore_optimizer=not reset_optimizer_on_resume,
+        )
         if step >= training["encoder_frozen_steps"]:
             for parameter in encoder_params:
                 parameter.requires_grad_(True)
     log_path = run_dir / "metrics.jsonl"
+    if resume:
+        _truncate_metrics(log_path, step)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     accumulation = training["gradient_accumulation_steps"]
     optimizer.zero_grad(set_to_none=True)
     model.train()
 
-    while step < training["max_steps"]:
+    while step < stop_at_step:
         if step == training["encoder_frozen_steps"]:
             for parameter in encoder_params:
                 parameter.requires_grad_(True)
         losses = []
+        component_values: dict[str, list[float]] = {}
+        router_stat_values: dict[str, list[list[float] | float]] = {}
+        token_nll_sums, token_counts = [], []
+        microbatches = []
         for _ in range(accumulation):
             try:
                 batch = next(batches)
@@ -171,20 +199,40 @@ def train(
                     batch = next(batches)
                 except StopIteration as exc:
                     raise RuntimeError("ViCocktail train split yielded no batches") from exc
-            batch = {
+            microbatches.append({
                 key: value.to(device) if isinstance(value, torch.Tensor) else value
                 for key, value in batch.items()
-            }
+            })
+        microbatch_token_counts = [
+            int(batch["labels"].ne(model.ignore_id).sum()) + batch["labels"].shape[0]
+            for batch in microbatches
+        ]
+        accumulated_tokens = sum(microbatch_token_counts)
+        if accumulated_tokens == 0:
+            raise ValueError("accumulation group has no valid target tokens")
+        for batch, valid_tokens in zip(microbatches, microbatch_token_counts):
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
                 output = model(batch)
                 if not torch.isfinite(output.loss):
                     raise FloatingPointError(f"non-finite training loss at step {step}")
-                loss = output.loss / accumulation
+                weighted_ce = output.loss_components["weighted_loss_ce"]
+                auxiliary_loss = output.loss - weighted_ce
+                loss = weighted_ce * (valid_tokens / accumulated_tokens) + auxiliary_loss / accumulation
             scaler.scale(loss).backward()
-            losses.append(float(output.loss.detach()))
+            losses.append(float(loss.detach()))
+            token_nll_sums.append(float(output.token_loss.detach()) * valid_tokens)
+            token_counts.append(valid_tokens)
+            for name, value in output.loss_components.items():
+                component_values.setdefault(name, []).append(float(value.detach()))
+            for layer_index, layer_stats in enumerate(output.router_stats):
+                for name, value in layer_stats.items():
+                    scalar = value.detach().float().cpu()
+                    router_stat_values.setdefault(
+                        f"train/router/layer_{layer_index}/{name}", []
+                    ).append(scalar.item() if scalar.ndim == 0 else scalar.tolist())
 
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         scaler.step(optimizer)
         scaler.update()
         optimizer.zero_grad(set_to_none=True)
@@ -192,15 +240,28 @@ def train(
         step += 1
 
         if step % 25 == 0:
-            row = {"step": step, "train_loss": float(np.mean(losses)), "lr": scheduler.get_last_lr()}
+            row = {
+                "step": step,
+                "train_loss": float(sum(losses)),
+                "token_nll_per_token": sum(token_nll_sums) / max(1, sum(token_counts)),
+                **{f"train/{name}": float(np.mean(values)) for name, values in component_values.items()},
+                **{
+                    name: np.asarray(values, dtype=np.float64).mean(axis=0).tolist()
+                    if isinstance(values[0], list)
+                    else float(np.mean(values))
+                    for name, values in router_stat_values.items()
+                },
+                "train/gradient_norm": float(grad_norm),
+                "lr": scheduler.get_last_lr(),
+            }
             with log_path.open("a", encoding="utf-8") as output:
                 output.write(json.dumps(row) + "\n")
             print(json.dumps(row), flush=True)
 
-        if step % training["save_steps"] == 0 or step == training["max_steps"]:
+        if step % training["save_steps"] == 0 or step == stop_at_step:
             _save(latest, _checkpoint(model, optimizer, scheduler, step, best_wer, run_config))
 
-        if step % training["eval_steps"] == 0 or step == training["max_steps"]:
+        if step % training["eval_steps"] == 0 or step == stop_at_step:
             wer = evaluate_split(
                 model,
                 validation_rows,
@@ -230,6 +291,8 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--validation-eval-samples", type=int)
+    parser.add_argument("--stop-at-step", type=int)
+    parser.add_argument("--reset-optimizer-on-resume", action="store_true")
     args = parser.parse_args()
     result = train(
         args.experiment,
@@ -238,6 +301,8 @@ def main() -> None:
         args.resume,
         args.max_steps,
         args.validation_eval_samples,
+        args.stop_at_step,
+        args.reset_optimizer_on_resume,
     )
     print(f"best_checkpoint={result}", flush=True)
 
