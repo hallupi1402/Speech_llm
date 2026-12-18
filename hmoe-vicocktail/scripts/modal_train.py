@@ -121,6 +121,7 @@ def evaluate_job(
     video_off: bool = False,
     limit: int | None = None,
     show_examples: int = 0,
+    diagnose_eos: bool = False,
 ):
     command = [
         sys.executable,
@@ -139,6 +140,8 @@ def evaluate_job(
         command.extend(("--limit", str(limit)))
     if show_examples:
         command.extend(("--show-examples", str(show_examples)))
+    if diagnose_eos:
+        command.append("--diagnose-eos")
     subprocess.run(command, cwd=REMOTE, check=True)
 
 
@@ -170,7 +173,8 @@ def evaluate(
     gpu: str = "T4",
     limit: int | None = None,
     show_examples: int = 0,
+    diagnose_eos: bool = False,
 ):
     evaluate_job.with_options(gpu=gpu).remote(
-        experiment, checkpoint, split, video_off, limit, show_examples
+        experiment, checkpoint, split, video_off, limit, show_examples, diagnose_eos
     )

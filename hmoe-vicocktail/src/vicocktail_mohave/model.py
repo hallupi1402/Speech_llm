@@ -241,6 +241,44 @@ class Recognizer(nn.Module):
                 layer.last_losses = None
 
     @torch.inference_mode()
+    def teacher_forced_logits(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return decoder logits and EOS-appended targets for EOS diagnostics."""
+        from src.nets.backend.transformer.add_sos_eos import add_sos_eos
+        from src.nets.backend.transformer.mask import target_mask
+
+        was_training = self.training
+        self.eval()
+        encoder = self.avsr.encoder
+        modalities = torch.tensor(
+            [True, self.use_video], dtype=torch.bool, device=batch["videos"].device
+        ).expand(batch["videos"].shape[0], -1)
+        encoder._active_modality_mask = modalities
+        try:
+            valid_source = (
+                torch.arange(batch["videos"].shape[2], device=batch["videos"].device)[None, :]
+                < batch["video_lengths"][:, None]
+            )
+            memory = encoder(
+                input_features=batch["audios"],
+                video=batch["videos"],
+                attention_mask=valid_source,
+            ).last_hidden_state
+            if self.avsr.proj_decoder is not None:
+                memory = self.avsr.proj_decoder(memory)
+            ys_in, ys_out = add_sos_eos(batch["labels"], self.sos, self.eos, self.ignore_id)
+            logits, _ = self.avsr.decoder(
+                ys_in,
+                target_mask(ys_in, self.ignore_id),
+                memory,
+                valid_source.unsqueeze(-2),
+            )
+            return logits.float(), ys_out
+        finally:
+            encoder._active_modality_mask = None
+            if was_training:
+                self.train()
+
+    @torch.inference_mode()
     def transcribe(self, batch: dict[str, torch.Tensor], tokenizer: Any, beam_size: int = 3) -> list[str]:
         from src.nets.batch_beam_search import BatchBeamSearch
 
@@ -273,16 +311,29 @@ class Recognizer(nn.Module):
                 pre_beam_score_key=None,
             )
             predictions = []
+            decode_stats = []
             for index in range(memory.shape[0]):
                 hypotheses = beam(memory[index])
-                tokens = hypotheses[0].yseq[1:].cpu() if hypotheses else torch.empty(0, dtype=torch.long)
                 if hypotheses:
-                    print(
-                        f"[DEBUG-beam-12k] source_steps={memory.shape[1]} "
-                        f"decoded_tokens={len(tokens)} hit_maxlen={len(tokens) == memory.shape[1]}",
-                        flush=True,
-                    )
+                    best = hypotheses[0]
+                    tokens = best.yseq[1:].cpu()
+                    ended_with_eos = int(best.yseq[-1]) == self.eos
+                    at_limit = best.yseq.numel() == memory.shape[1] + 2
+                    emitted_eos_at_limit = at_limit and int(best.yseq[-2]) == self.eos
+                    forced = ended_with_eos and at_limit and not emitted_eos_at_limit
+                    lexical_tokens = int(tokens.ne(self.eos).sum())
+                else:
+                    tokens = torch.empty(0, dtype=torch.long)
+                    ended_with_eos = forced = False
+                    lexical_tokens = 0
+                decode_stats.append({
+                    "natural_eos": ended_with_eos and not forced,
+                    "forced_eos": forced,
+                    "hyp_token_length": lexical_tokens,
+                    "source_length": int(memory.shape[1]),
+                })
                 predictions.append(tokenizer.post_process(tokens).replace("<eos>", "").strip())
+            self.last_decode_stats = decode_stats
             return predictions
         finally:
             encoder._active_modality_mask = None

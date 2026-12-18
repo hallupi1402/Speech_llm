@@ -279,8 +279,8 @@ Unfreeze encoder, tiếp tục huấn luyện decoder. Cân nhắc learning rate
 | Optimizer | Adam (LRS3) | Adam, kiểm tra config |
 | Peak LR | 5e-4 (LRS3) | Tuning trên validation; không mặc định dùng nguyên |
 | LR schedule | Warmup + polynomial decay | Theo pipeline tương thích |
-| LRS3 freeze / tổng | 90K / 120K steps | Không sao chép máy móc |
-| MuAViC freeze / tổng | 10K / 120K steps | Tham khảo chiến lược freeze ngắn hơn |
+| LRS3 freeze / tổng | 90K / 120K steps | **Chọn cho ViCocktail** vì cùng dạng bài AVSR một ngôn ngữ, đánh giá độ bền với nhiễu |
+| MuAViC freeze / tổng | 10K / 120K steps | Khác benchmark; không dùng lịch này cho cấu hình hiện tại |
 | LRS3 batch | 8,000 AV frames / step | Chốt bằng pilot theo effective frames/step |
 | Precision | Không lấy làm giả định | FP16/BF16 tùy GPU |
 | Checkpoint selection | — | Macro validation WER; chốt trước khi test |

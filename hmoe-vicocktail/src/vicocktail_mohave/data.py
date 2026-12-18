@@ -98,5 +98,4 @@ class ViCocktailCollator:
         batch["video_lengths"] = batch["video_lengths"].long()
         batch["audio_lengths"] = batch["audio_lengths"].long()
         batch["transcripts"] = [normalize_text(_text(row["label"])) for row in rows]
-        batch["sample_ids"] = [row.get("sample_id", "<missing>") for row in rows]
         return batch

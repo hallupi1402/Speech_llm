@@ -12,7 +12,7 @@ training:
   shuffle_buffer: 10000
   batch_size: 2
   gradient_accumulation_steps: 1
-  encoder_frozen_steps: 10000
+  encoder_frozen_steps: 90000
   max_steps: 120000
   learning_rate: 0.0001
   encoder_learning_rate: 0.00001
