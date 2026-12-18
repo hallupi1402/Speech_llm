@@ -11,7 +11,7 @@ import torch
 from torch.utils.data import DataLoader
 import yaml
 
-from .data import ViCocktailCollator, load_train_validation
+from .data import ViCocktailCollator, build_interference_audio_pool, load_train_validation
 from .evaluate import evaluate_split
 from .model import Recognizer
 
@@ -50,13 +50,18 @@ def _truncate_metrics(path: Path, checkpoint_step: int) -> None:
     temp.replace(path)
 
 
-def _checkpoint(model, optimizer, scheduler, step, best_wer, config):
+def _checkpoint(
+    model, optimizer, scheduler, step, best_wer, config,
+    av_frames_seen: int = 0, av_frames_counted_from_step: int = 0,
+):
     return {
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
         "scheduler": scheduler.state_dict(),
         "step": step,
         "best_wer": best_wer,
+        "av_frames_seen": av_frames_seen,
+        "av_frames_counted_from_step": av_frames_counted_from_step,
         "config": config,
         "rng": {
             "python": random.getstate(),
@@ -81,7 +86,13 @@ def _restore(path: Path, model, optimizer, scheduler, restore_optimizer: bool = 
     torch.set_rng_state(state["rng"]["torch"])
     if torch.cuda.is_available() and state["rng"]["cuda"] is not None:
         torch.cuda.set_rng_state_all(state["rng"]["cuda"])
-    return int(state["step"]), float(state["best_wer"])
+    step = int(state["step"])
+    return (
+        step,
+        float(state["best_wer"]),
+        int(state.get("av_frames_seen", 0)),
+        int(state.get("av_frames_counted_from_step", step)),
+    )
 
 
 def train(
@@ -150,7 +161,21 @@ def train(
         source["dataset"], source["dataset_revision"],
         training["validation_samples"], training["seed"], training["shuffle_buffer"],
     )
-    train_collator = ViCocktailCollator(source_root, tokenizer_root, subset="train")
+    interference_audio = build_interference_audio_pool(
+        train_rows,
+        source["dataset"],
+        source["dataset_revision"],
+        training["interference_pool_size"],
+        training["seed"],
+        os.environ.get("HF_HOME", str(root / "artifacts/cache")),
+        source_root,
+    )
+    train_collator = ViCocktailCollator(
+        source_root,
+        tokenizer_root,
+        subset="train",
+        speech_dataset=interference_audio,
+    )
     validation_collator = ViCocktailCollator(source_root, tokenizer_root, subset="val")
     train_loader = DataLoader(
         train_rows,
@@ -162,11 +187,11 @@ def train(
 
     run_dir.mkdir(parents=True, exist_ok=True)
     latest = run_dir / "latest.pt"
-    step, best_wer = 0, float("inf")
+    step, best_wer, av_frames_seen, av_frames_counted_from_step = 0, float("inf"), 0, 0
     if resume:
         if not latest.is_file():
             raise FileNotFoundError(f"cannot resume; checkpoint missing: {latest}")
-        step, best_wer = _restore(
+        step, best_wer, av_frames_seen, av_frames_counted_from_step = _restore(
             latest, model, optimizer, scheduler,
             restore_optimizer=not reset_optimizer_on_resume,
         )
@@ -210,6 +235,11 @@ def train(
         accumulated_tokens = sum(microbatch_token_counts)
         if accumulated_tokens == 0:
             raise ValueError("accumulation group has no valid target tokens")
+        av_frames_step = (
+            sum(int(batch["video_lengths"].sum()) for batch in microbatches)
+            if model.use_video else 0
+        )
+        av_frames_seen += av_frames_step
         for batch, valid_tokens in zip(microbatches, microbatch_token_counts):
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
                 output = model(batch)
@@ -252,6 +282,9 @@ def train(
                     for name, values in router_stat_values.items()
                 },
                 "train/gradient_norm": float(grad_norm),
+                "train/av_frames_per_update": av_frames_step,
+                "train/av_frames_seen": av_frames_seen,
+                "train/av_frames_counted_from_step": av_frames_counted_from_step,
                 "lr": scheduler.get_last_lr(),
             }
             with log_path.open("a", encoding="utf-8") as output:
@@ -259,7 +292,10 @@ def train(
             print(json.dumps(row), flush=True)
 
         if step % training["save_steps"] == 0 or step == stop_at_step:
-            _save(latest, _checkpoint(model, optimizer, scheduler, step, best_wer, run_config))
+            _save(latest, _checkpoint(
+                model, optimizer, scheduler, step, best_wer, run_config,
+                av_frames_seen, av_frames_counted_from_step,
+            ))
 
         if step % training["eval_steps"] == 0 or step == stop_at_step:
             wer = evaluate_split(
@@ -275,10 +311,16 @@ def train(
             print(json.dumps(row), flush=True)
             if wer < best_wer:
                 best_wer = wer
-                _save(run_dir / "best.pt", _checkpoint(model, optimizer, scheduler, step, best_wer, run_config))
+                _save(run_dir / "best.pt", _checkpoint(
+                    model, optimizer, scheduler, step, best_wer, run_config,
+                    av_frames_seen, av_frames_counted_from_step,
+                ))
             with log_path.open("a", encoding="utf-8") as output:
                 output.write(json.dumps(row) + "\n")
-            _save(latest, _checkpoint(model, optimizer, scheduler, step, best_wer, run_config))
+            _save(latest, _checkpoint(
+                model, optimizer, scheduler, step, best_wer, run_config,
+                av_frames_seen, av_frames_counted_from_step,
+            ))
 
     return run_dir / "best.pt"
 

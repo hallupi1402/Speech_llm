@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -47,10 +48,99 @@ def load_test_split(dataset_id: str, revision: str, split: str):
     return load_dataset(dataset_id, split=split, streaming=True, revision=revision)
 
 
+def build_interference_audio_pool(
+    train_rows,
+    dataset_id: str,
+    revision: str,
+    size: int,
+    seed: int,
+    cache_root: str | Path,
+    source_root: str | Path,
+) -> list[dict[str, str]]:
+    """Cache a small, repeatable pool of clean train audio for speech mixing."""
+    if size < 1:
+        raise ValueError("interference pool size must be positive")
+    dataset_key = dataset_id.replace("/", "--")
+    cache_dir = Path(cache_root) / "vicocktail-interference" / dataset_key / f"{revision}-{size}-{seed}"
+    manifest = cache_dir / "manifest.json"
+    if manifest.is_file():
+        entries = json.loads(manifest.read_text(encoding="utf-8"))
+        if len(entries) == size and all((cache_dir / name).is_file() for name in entries):
+            return [{"video": str(cache_dir / name)} for name in entries]
+        raise RuntimeError(f"incomplete ViCocktail interference cache: {cache_dir}")
+
+    import torchaudio
+
+    source_root = Path(source_root)
+    sys.path.insert(0, str(source_root))
+    from src.dataset.avhubert_dataset import load_audio
+
+    cache_dir.parent.mkdir(parents=True, exist_ok=True)
+    rows = train_rows.take(size * 4)
+    names = []
+    with tempfile.TemporaryDirectory(prefix="pool-", dir=cache_dir.parent) as temporary:
+        pool_dir = Path(temporary)
+        for row in rows:
+            video = row["video"]
+            if isinstance(video, Mapping):
+                video = video.get("bytes") or video.get("path")
+            if isinstance(video, (bytes, bytearray, memoryview)):
+                video_path = pool_dir / f"source-{len(names)}.mp4"
+                video_path.write_bytes(bytes(video))
+                remove_video = True
+            elif isinstance(video, (str, os.PathLike)) and os.path.isfile(video):
+                video_path = Path(video)
+                remove_video = False
+            else:
+                continue
+
+            audio = load_audio(os.fspath(video_path))
+            if remove_video:
+                video_path.unlink(missing_ok=True)
+            duration = audio.shape[0] / 16000
+            if not 2 <= duration <= 10:
+                continue
+            name = f"audio-{len(names):05d}.wav"
+            torchaudio.save(str(pool_dir / name), audio.transpose(0, 1).contiguous(), 16000)
+            names.append(name)
+            if len(names) == size:
+                break
+
+        if len(names) != size:
+            raise RuntimeError(
+                f"could build only {len(names)} of {size} ViCocktail interference clips"
+            )
+        (pool_dir / "manifest.json").write_text(json.dumps(names), encoding="utf-8")
+        try:
+            os.rename(pool_dir, cache_dir)
+        except FileExistsError:
+            if not (cache_dir / "manifest.json").is_file():
+                raise
+
+    return [{"video": str(cache_dir / name)} for name in names]
+
+
+class _TrainingVideoTransform:
+    def __init__(self, transform, horizontal_flip: bool):
+        self.transform = transform
+        self.horizontal_flip = horizontal_flip
+
+    def __call__(self, video):
+        if self.horizontal_flip and torch.rand(()) < 0.5:
+            video = torch.flip(video, dims=(-1,))
+        return self.transform(video)
+
+
 class ViCocktailCollator:
     """Adapt ViCocktail MP4 shards to the pinned AV-HuBERT collator."""
 
-    def __init__(self, source_root: str | Path, tokenizer_root: str | Path, subset: str):
+    def __init__(
+        self,
+        source_root: str | Path,
+        tokenizer_root: str | Path,
+        subset: str,
+        speech_dataset: list[dict[str, str]] | None = None,
+    ):
         self.source_root = Path(source_root)
         self.tokenizer_root = Path(tokenizer_root)
         if not (self.source_root / "src/dataset/avhubert_dataset.py").is_file():
@@ -63,12 +153,17 @@ class ViCocktailCollator:
             str(self.tokenizer_root / "unigram2048.model"),
             str(self.tokenizer_root / "unigram2048_units.txt"),
         )
+        audio_transform = AudioTransform(subset=subset, speech_dataset=speech_dataset)
+        if subset == "train" and speech_dataset:
+            # ViCocktail uses these target-to-interferer SNRs; AVSRCocktail's
+            # generic transform otherwise also samples 15 and 20 dB.
+            audio_transform.audio_pipeline[1].snr_levels = [-5, 0, 5, 10]
         self.collate = DataCollator(
             text_transform=self.text,
-            # shortcut: training uses the dataset's provided audio as-is; add a
-            # train-only interference pool when ViCocktail train is confirmed clean.
-            audio_transform=AudioTransform(subset=subset),
-            video_transform=VideoTransform(subset=subset),
+            audio_transform=audio_transform,
+            video_transform=_TrainingVideoTransform(
+                VideoTransform(subset=subset), horizontal_flip=subset == "train"
+            ),
         )
 
     def __call__(self, rows):

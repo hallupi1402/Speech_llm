@@ -51,4 +51,4 @@ PYTHONPATH="src:references/AVSRCocktail" python -m vicocktail_mohave.train --exp
 
 The initial config is [configs/experiments.yaml](configs/experiments.yaml). It uses the MuAViC English encoder, a fresh Vietnamese decoder, sequence-to-sequence loss, and the proposal's router-loss weights.
 
-Training currently consumes audio as provided by ViCocktail; it does not create additional speaker mixtures. Confirm the train split's audio conditions before interpreting noisy-test results as a full reproduction of the proposal's augmentation recipe.
+Training now applies ViCocktail-style speech interference from a cached pool sampled from the train split, with target-to-interferer SNRs of -5, 0, 5, and 10 dB. It also applies the paper's visual horizontal flip alongside the upstream random crop and adaptive time masking. Validation and test do not synthesize additional interference; the nine published test splits are evaluated as provided.

@@ -10,6 +10,7 @@ training:
   seed: 11
   validation_samples: 1024
   shuffle_buffer: 10000
+  interference_pool_size: 512
   batch_size: 2
   gradient_accumulation_steps: 1
   encoder_frozen_steps: 90000

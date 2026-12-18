@@ -28,7 +28,7 @@ scripts/modal_train.py          # Modal GPU jobs and persistent volume
 
 | Module | Contract |
 |---|---|
-| `data.py` | Converts ViCocktail rows with an MP4 `video` and Vietnamese `label` into padded audio/video/token batches using AVSRCocktail preprocessing. |
+| `data.py` | Converts ViCocktail rows with an MP4 `video` and Vietnamese `label` into padded audio/video/token batches using AVSRCocktail preprocessing; builds a cached train-only speech interference pool. |
 | `model.py` | Loads the pinned encoder checkpoint strictly, creates a fresh Vietnamese decoder, and runs matched audio-only, AV-FFN, or AV-H-MoE conditions. |
 | `hmoe.py` | Replaces a decoder FFN without changing its tensor shape. Selects one audio expert and one visual expert per token and weights their outputs with the group router. Padding is excluded from auxiliary losses. |
 | `train.py` | Shares optimizer, freezing schedule, checkpointing, resume, and validation across E1–E3. |
@@ -51,7 +51,7 @@ The source repositories are fetched at fixed commits by `scripts/prepare_upstrea
 
 Modal stores the Hugging Face cache, logs, and checkpoints in the `vicocktail-mohave` Volume. The initial GPU choice is T4; use a larger GPU if the pilot does not fit. Full training has not been run as part of this implementation.
 
-The current adapter does not synthesize extra overlapping speakers during training; it uses ViCocktail's training audio as provided. Confirm whether that split already contains mixtures. If it is clean, add a train-only interference pool before treating this recipe as a full reproduction of the proposal's augmentation plan.
+Training uses a cached 512-clip audio pool sampled from ViCocktail train to add up to two interfering speakers at the paper's SNR levels. Visual augmentation includes horizontal flip, random crop, and adaptive time masking. Validation uses 1,024 randomly held-out utterances from train; the paper does not describe a validation split. Source-video-grouped validation should replace the utterance-level split if metadata-backed manifests are added, to prevent same-video leakage.
 
 ## Out of scope
 
