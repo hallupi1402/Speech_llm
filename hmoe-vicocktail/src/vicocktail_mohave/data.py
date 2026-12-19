@@ -40,6 +40,33 @@ def load_train_validation(dataset_id: str, revision: str, count: int, seed: int,
     return train, validation
 
 
+def load_fixed_validation_samples(rows, count: int, manifest_path: str | Path):
+    if count < 1:
+        raise ValueError("fixed validation sample count must be positive")
+    samples = list(rows.take(count))
+    if len(samples) != count:
+        raise RuntimeError(f"validation split yielded only {len(samples)} of {count} fixed samples")
+    sample_ids = [_text(row["sample_id"]).strip() for row in samples]
+    if any(not sample_id for sample_id in sample_ids) or len(set(sample_ids)) != count:
+        raise RuntimeError("fixed validation samples require unique, non-empty sample_id values")
+
+    manifest_path = Path(manifest_path)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    if manifest_path.is_file():
+        saved_ids = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if set(sample_ids) != set(saved_ids):
+            raise RuntimeError(
+                "fixed validation sample IDs changed; refusing to compare different examples"
+            )
+        samples_by_id = dict(zip(sample_ids, samples))
+        samples = [samples_by_id[sample_id] for sample_id in saved_ids]
+    else:
+        temporary = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
+        temporary.write_text(json.dumps(sample_ids, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(manifest_path)
+    return samples
+
+
 def load_test_split(dataset_id: str, revision: str, split: str):
     from datasets import load_dataset
 
@@ -69,7 +96,7 @@ def build_interference_audio_pool(
             return [{"video": str(cache_dir / name)} for name in entries]
         raise RuntimeError(f"incomplete ViCocktail interference cache: {cache_dir}")
 
-    import torchaudio
+    from scipy.io import wavfile
 
     source_root = Path(source_root)
     sys.path.insert(0, str(source_root))
@@ -101,7 +128,12 @@ def build_interference_audio_pool(
             if not 2 <= duration <= 10:
                 continue
             name = f"audio-{len(names):05d}.wav"
-            torchaudio.save(str(pool_dir / name), audio.transpose(0, 1).contiguous(), 16000)
+            waveform = audio.squeeze(-1).clamp(-1, 1)
+            wavfile.write(
+                str(pool_dir / name),
+                16000,
+                (waveform * 32767).to(torch.int16).numpy(),
+            )
             names.append(name)
             if len(names) == size:
                 break
@@ -193,4 +225,5 @@ class ViCocktailCollator:
         batch["video_lengths"] = batch["video_lengths"].long()
         batch["audio_lengths"] = batch["audio_lengths"].long()
         batch["transcripts"] = [normalize_text(_text(row["label"])) for row in rows]
+        batch["sample_ids"] = [_text(row["sample_id"]).strip() for row in rows]
         return batch

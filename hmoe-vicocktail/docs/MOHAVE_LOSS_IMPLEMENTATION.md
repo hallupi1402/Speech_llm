@@ -36,9 +36,21 @@ The paper does not specify a public reference implementation in its proceedings 
 
 The trainer logs `train/loss_total`, `train/loss_ce`, raw audio/visual balance and bias terms, raw inter/audio/visual z terms, aggregate auxiliary losses, weighted auxiliary losses, modality ratios, mean group weights, gradient norm, learning rates, and per-layer expert counts/group means separated by audio-only, visual-only, and AV input. `token_nll_per_token` is the token-normalized CE metric. Training uses one process and computes routing statistics per microbatch, not globally across workers.
 
+For an accumulation update, `token_nll_per_token` is the CE weighted by valid target-token count across microbatches; valid targets include EOS and exclude padding. `train/loss_ce`, `train/loss_balance`, `train/loss_bias`, `train/loss_z`, and `train/loss_total` are simple means of the corresponding per-microbatch values. `train_loss` is the sum of the microbatch losses after applying token-count weighting to CE and dividing auxiliary loss by the accumulation count, so it is the logged value closest to the objective used for that optimizer update. These fields can differ slightly because they use different averaging.
+
+Example from one pilot update: CE `7.8221` + balance `2.0343 × 0.01` + bias `0.6324 × 0.01` + z `1.8107 × 0.001` = total `7.8506`. The raw balance is the audio-group term plus the visual-group term; raw bias is the audio-only term plus the visual-only term; raw z is the mean of the inter-modal, audio-router, and visual-router z terms. The CE scale near 7.8 is plausible for a newly initialized decoder predicting among roughly 2,048 tokens; it is not itself a WER or a measure of whether decoding has learned to stop.
+
+## Paper-fidelity limits
+
+The implementation matches the published objective terms and coefficients in Eq. (3)–(6), (11)–(15): CE plus `0.01 * L_B + 0.01 * L_S + 0.001 * L_Z`. It uses no CTC term. The paper does not specify CE reduction, so token-mean CE is an explicit choice. It also does not specify how hierarchical router z-losses or auxiliary losses are aggregated across routers/layers; this implementation averages the three router z-losses and averages each auxiliary component over the nine decoder layers.
+
+One relevant difference for the current `batch_size: 4`, `gradient_accumulation_steps: 16` setup: each router auxiliary loss is computed inside each microbatch and those scalar losses are then averaged across the 16 microbatches. The paper defines its routing statistics over a batch. Because `f * P` is nonlinear and an individual microbatch may contain no audio-only or visual-only examples, averaging per-microbatch losses is not mathematically identical to computing `L_B` and `L_S` once over all 64 examples/tokens in the effective batch. The paper does not describe gradient accumulation, so this is a documented implementation choice, not a confirmed paper-equivalent reduction. A strictly effective-batch calculation would require aggregating router assignment/probability statistics across all microbatches before forming the auxiliary losses.
+
 ## Checkpoint compatibility
 
 The latest E3 checkpoint was trained before this loss correction, using CE sum divided by batch size and a single aggregate router-loss log. Its model weights remain loadable. Its optimizer moments were formed under a much larger CE gradient scale, so continuing with the new token-mean objective while restoring those moments is not an equivalent uninterrupted run. To continue its weights at the saved global step while starting fresh optimizer moments and preserving the LR schedule, use `modal run scripts/modal_train.py::train --experiment E3 --resume --reset-optimizer-on-resume`. Ordinary `--resume` still restores optimizer state for an unchanged objective. This change does not rewrite existing checkpoints.
+
+New checkpoints also include AMP scaler and Hugging Face streaming-dataset cursor states. Older checkpoints lack these fields; resume remains possible but logs a warning, starts a fresh scaler, and restarts the training stream. Hugging Face refills the shuffle buffer after restoring the stream cursor, so exact sample order is not guaranteed. The latest run directory and cross-workspace handoff commands are documented in the README.
 
 ## Observed corrected-objective run
 

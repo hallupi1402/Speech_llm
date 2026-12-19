@@ -53,6 +53,8 @@ Modal stores the Hugging Face cache, logs, and checkpoints in the `vicocktail-mo
 
 Training uses a cached 512-clip audio pool sampled from ViCocktail train to add up to two interfering speakers at the paper's SNR levels. Visual augmentation includes horizontal flip, random crop, and adaptive time masking. Validation uses 1,024 randomly held-out utterances from train; the paper does not describe a validation split. Source-video-grouped validation should replace the utterance-level split if metadata-backed manifests are added, to prevent same-video leakage.
 
+At each E3 validation interval, the trainer also saves ref/hyp JSONL records for the same 20 validation `sample_id`s. The manifest is checked on resume to prevent silently changing the diagnostic examples.
+
 ## Out of scope
 
 No extra model families, CTC objective, PhoWhisper baseline, tone-aware loss, router variants, or broad experiment framework. The core comparison stays focused on vision and H-MoE.

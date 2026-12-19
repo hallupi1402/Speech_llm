@@ -9,16 +9,17 @@ source:
 training:
   seed: 11
   validation_samples: 1024
+  validation_sample_log_count: 20
   shuffle_buffer: 10000
   interference_pool_size: 512
-  batch_size: 2
-  gradient_accumulation_steps: 1
+  batch_size: 4
+  gradient_accumulation_steps: 16
   encoder_frozen_steps: 90000
   max_steps: 120000
   learning_rate: 0.0001
   encoder_learning_rate: 0.00001
   warmup_steps: 4000
-  save_steps: 2000
+  save_steps: 1000
   eval_steps: 2000
   beam_size: 3
   loss_weights:
