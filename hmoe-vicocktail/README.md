@@ -67,7 +67,7 @@ During E3 training, each validation checkpoint also writes predictions for the s
 
 ### Resume and move a run to another Modal workspace
 
-Training saves `runs/E3/latest.pt` every 1,000 optimizer steps. It contains model, optimizer, scheduler, AMP scaler, step, random-number-generator, and Hugging Face streaming-dataset cursor states. Modal retries automatically resume from `latest.pt` when it exists; manual resume also uses `--resume`. Use `latest.pt`, not `best.pt`, because `best.pt` is only the lowest-validation-WER model. The streaming shuffle buffer is refilled after resume, so its exact sample order can change slightly.
+Training saves `runs/E3/latest.pt` every 500 optimizer steps. It contains model, optimizer, scheduler, AMP scaler, step, random-number-generator, and Hugging Face streaming-dataset cursor states. Modal retries automatically resume from `latest.pt` when it exists; manual resume also uses `--resume`. Use `latest.pt`, not `best.pt`, because `best.pt` is only the lowest-validation-WER model. The streaming shuffle buffer is refilled after resume, so its exact sample order can change slightly. If a restored stream cursor yields no batches in a new workspace, pass `--reset-data-on-resume`; this keeps model and optimizer state but restarts the data iterator, so some training examples may repeat.
 
 Modal Volumes belong to a workspace, so move the run through a local directory:
 

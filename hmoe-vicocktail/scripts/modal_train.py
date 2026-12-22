@@ -78,6 +78,7 @@ def train_job(
     run_group: str = "runs",
     stop_at_step: int | None = None,
     reset_optimizer_on_resume: bool = False,
+    reset_data_on_resume: bool = False,
 ):
     if experiment not in {"E1", "E2", "E3"}:
         raise ValueError("experiment must be E1, E2, or E3")
@@ -105,6 +106,8 @@ def train_job(
         command.extend(("--stop-at-step", str(stop_at_step)))
     if reset_optimizer_on_resume:
         command.append("--reset-optimizer-on-resume")
+    if reset_data_on_resume:
+        command.append("--reset-data-on-resume")
     try:
         subprocess.run(command, cwd=REMOTE, check=True)
     finally:
@@ -229,9 +232,11 @@ def train(
     max_steps: int | None = None,
     stop_at_step: int | None = None,
     reset_optimizer_on_resume: bool = False,
+    reset_data_on_resume: bool = False,
 ):
     train_job.with_options(gpu=gpu).remote(
-        experiment, resume, max_steps, None, "runs", stop_at_step, reset_optimizer_on_resume
+        experiment, resume, max_steps, None, "runs", stop_at_step,
+        reset_optimizer_on_resume, reset_data_on_resume,
     )
 
 

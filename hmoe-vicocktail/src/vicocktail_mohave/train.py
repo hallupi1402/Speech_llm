@@ -92,6 +92,7 @@ def _restore_rng(rng: dict) -> None:
 def _restore(
     path: Path, model, optimizer, scheduler, scaler, train_rows,
     restore_optimizer: bool = True,
+    restore_data_state: bool = True,
 ):
     state = torch.load(path, map_location="cpu", weights_only=False)
     model.load_state_dict(state["model"], strict=True)
@@ -106,10 +107,12 @@ def _restore(
     else:
         print("resume_warning=checkpoint_has_no_amp_scaler_state", flush=True)
     data_state = state.get("train_data_state")
-    if data_state is not None:
+    if data_state is not None and restore_data_state:
         # shortcut: shuffle-buffer order changes on resume, serialize the buffer if exact sample replay is required.
         train_rows.load_state_dict(data_state)
         print("resume_data=stream_cursor_restored_shuffle_buffer_refilled", flush=True)
+    elif data_state is not None:
+        print("resume_data=stream_restarted", flush=True)
     else:
         print("resume_warning=checkpoint_has_no_train_data_state_stream_restarts", flush=True)
     _restore_rng(state["rng"])
@@ -136,6 +139,7 @@ def train(
     profile_unfreeze_encoder: bool = False,
     batch_size: int | None = None,
     gradient_accumulation_steps: int | None = None,
+    reset_data_on_resume: bool = False,
 ) -> Path:
     if experiment not in {"E1", "E2", "E3"}:
         raise ValueError("experiment must be E1, E2, or E3")
@@ -264,6 +268,7 @@ def train(
         (step, best_wer, av_frames_seen, av_frames_counted_from_step, resume_rng) = _restore(
             latest, model, optimizer, scheduler, scaler, train_rows,
             restore_optimizer=not reset_optimizer_on_resume,
+            restore_data_state=not reset_data_on_resume,
         )
         if step >= training["encoder_frozen_steps"]:
             for parameter in encoder_params:
@@ -449,6 +454,7 @@ def main() -> None:
     parser.add_argument("--validation-eval-samples", type=int)
     parser.add_argument("--stop-at-step", type=int)
     parser.add_argument("--reset-optimizer-on-resume", action="store_true")
+    parser.add_argument("--reset-data-on-resume", action="store_true")
     parser.add_argument("--profile-only", action="store_true")
     parser.add_argument("--profile-unfreeze-encoder", action="store_true")
     parser.add_argument("--batch-size", type=int)
@@ -467,6 +473,7 @@ def main() -> None:
         args.profile_unfreeze_encoder,
         args.batch_size,
         args.gradient_accumulation_steps,
+        args.reset_data_on_resume,
     )
     print(f"best_checkpoint={result}", flush=True)
 
