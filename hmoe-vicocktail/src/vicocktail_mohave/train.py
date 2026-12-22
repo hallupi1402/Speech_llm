@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
+from datetime import timedelta
+from itertools import islice
 import json
 import os
 import random
@@ -9,7 +12,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data import DataLoader, IterableDataset
 import yaml
 
 from .data import (
@@ -20,6 +25,27 @@ from .data import (
 )
 from .evaluate import evaluate_split, save_fixed_validation_samples
 from .model import Recognizer
+
+
+class RankRows(IterableDataset):
+    def __init__(self, rows, rank, world_size):
+        self.rows, self.rank, self.world_size = rows, rank, world_size
+
+    def __iter__(self):
+        rows = iter(self.rows)
+        while len(group := list(islice(rows, self.world_size))) == self.world_size:
+            yield group[self.rank]
+
+
+class DistributedLoss(torch.nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, batch, ce_scale, auxiliary_scale):
+        self.output = self.model(batch)
+        ce = self.output.loss_components["weighted_loss_ce"]
+        return ce * ce_scale + (self.output.loss - ce) * auxiliary_scale
 
 
 def _seed(seed: int) -> None:
@@ -86,15 +112,20 @@ def _restore_rng(rng: dict) -> None:
     np.random.set_state(rng["numpy"])
     torch.set_rng_state(rng["torch"])
     if torch.cuda.is_available() and rng["cuda"] is not None:
-        torch.cuda.set_rng_state_all(rng["cuda"])
+        if "cuda_device" in rng:
+            torch.cuda.set_rng_state(rng["cuda"][0])
+        else:
+            torch.cuda.set_rng_state_all(rng["cuda"])
 
 
 def _restore(
     path: Path, model, optimizer, scheduler, scaler, train_rows,
     restore_optimizer: bool = True,
     restore_data_state: bool = True,
+    rank: int = 0,
+    world_size: int = 1,
 ):
-    state = torch.load(path, map_location="cpu", weights_only=False)
+    state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
     model.load_state_dict(state["model"], strict=True)
     if restore_optimizer:
         optimizer.load_state_dict(state["optimizer"])
@@ -106,7 +137,12 @@ def _restore(
         scaler.load_state_dict(state["scaler"])
     else:
         print("resume_warning=checkpoint_has_no_amp_scaler_state", flush=True)
-    data_state = state.get("train_data_state")
+    rank_states = state.get("rank_states")
+    same_layout = rank_states is not None and len(rank_states) == world_size
+    local_state = rank_states[rank] if same_layout else state
+    data_state = local_state.get("train_data_state")
+    if world_size > 1 and not same_layout:
+        restore_data_state = False
     if data_state is not None and restore_data_state:
         # shortcut: shuffle-buffer order changes on resume, serialize the buffer if exact sample replay is required.
         train_rows.load_state_dict(data_state)
@@ -115,14 +151,14 @@ def _restore(
         print("resume_data=stream_restarted", flush=True)
     else:
         print("resume_warning=checkpoint_has_no_train_data_state_stream_restarts", flush=True)
-    _restore_rng(state["rng"])
+    rng = local_state["rng"] if same_layout or rank == 0 else None
     step = int(state["step"])
     return (
         step,
         float(state["best_wer"]),
         int(state.get("av_frames_seen", 0)),
         int(state.get("av_frames_counted_from_step", step)),
-        state["rng"],
+        rng,
     )
 
 
@@ -140,6 +176,8 @@ def train(
     batch_size: int | None = None,
     gradient_accumulation_steps: int | None = None,
     reset_data_on_resume: bool = False,
+    latest_only: bool = False,
+    skip_final_validation: bool = False,
 ) -> Path:
     if experiment not in {"E1", "E2", "E3"}:
         raise ValueError("experiment must be E1, E2, or E3")
@@ -173,7 +211,19 @@ def train(
         raise ValueError("stop_at_step must be positive")
     stop_at_step = min(stop_at_step or training["max_steps"], training["max_steps"])
     run_config = {**config, "experiment": experiment}
-    _seed(training["seed"])
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    distributed = world_size > 1
+    rank = int(os.environ.get("RANK", "0")) if distributed else 0
+    primary = rank == 0
+    if distributed:
+        if stop_at_step > training["encoder_frozen_steps"]:
+            raise ValueError("Distributed mode currently supports the frozen encoder stage only")
+        local_rank = int(os.environ["LOCAL_RANK"])
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group("nccl", timeout=timedelta(hours=1))
+        print(f"rank={rank} device=cuda:{local_rank} gpu={torch.cuda.get_device_name()}", flush=True)
+        run_config["world_size"] = world_size
+    _seed(training["seed"] + rank)
     root = Path(__file__).resolve().parents[2]
     source_root = root / "references/AVSRCocktail"
     tokenizer_root = root / "references/viCocktail"
@@ -230,12 +280,14 @@ def train(
     )
     run_dir.mkdir(parents=True, exist_ok=True)
     fixed_validation_samples = None
-    if experiment == "E3" and not profile_only:
+    if primary and experiment == "E3" and not profile_only:
         fixed_validation_samples = load_fixed_validation_samples(
             validation_rows,
             training.get("validation_sample_log_count", 20),
             run_dir / "validation_samples" / "manifest.json",
         )
+    if distributed and not primary:
+        dist.barrier()
     interference_audio = None if profile_only else build_interference_audio_pool(
         train_rows,
         source["dataset"],
@@ -245,6 +297,8 @@ def train(
         os.environ.get("HF_HOME", str(root / "artifacts/cache")),
         source_root,
     )
+    if distributed and primary:
+        dist.barrier()
     train_collator = ViCocktailCollator(
         source_root,
         tokenizer_root,
@@ -253,7 +307,7 @@ def train(
     )
     validation_collator = ViCocktailCollator(source_root, tokenizer_root, subset="val")
     train_loader = DataLoader(
-        train_rows,
+        RankRows(train_rows, rank, world_size) if distributed else train_rows,
         batch_size=training["batch_size"],
         collate_fn=train_collator,
         num_workers=0,
@@ -269,14 +323,15 @@ def train(
             latest, model, optimizer, scheduler, scaler, train_rows,
             restore_optimizer=not reset_optimizer_on_resume,
             restore_data_state=not reset_data_on_resume,
+            rank=rank, world_size=world_size,
         )
         if step >= training["encoder_frozen_steps"]:
             for parameter in encoder_params:
                 parameter.requires_grad_(True)
     log_path = run_dir / "metrics.jsonl"
-    if resume:
+    if primary and resume:
         _truncate_metrics(log_path, step)
-    else:
+    elif primary:
         log_path.unlink(missing_ok=True)
     batches = iter(train_loader)
     if resume_rng is not None:
@@ -285,6 +340,36 @@ def train(
     accumulation = training["gradient_accumulation_steps"]
     optimizer.zero_grad(set_to_none=True)
     model.train()
+
+    loss_model = DistributedLoss(model)
+    forward_model = DistributedDataParallel(
+        loss_model, device_ids=[torch.cuda.current_device()], find_unused_parameters=True,
+        broadcast_buffers=False, gradient_as_bucket_view=True,
+    ) if distributed else loss_model
+
+    def save_latest():
+        rank_states = None
+        if distributed:
+            local_state = {
+                "train_data_state": train_rows.state_dict(),
+                "rng": {
+                    "python": random.getstate(), "numpy": np.random.get_state(),
+                    "torch": torch.get_rng_state(), "cuda": [torch.cuda.get_rng_state()],
+                    "cuda_device": True,
+                },
+            }
+            rank_states = [None] * world_size
+            dist.all_gather_object(rank_states, local_state)
+        if primary:
+            state = _checkpoint(
+                model, optimizer, scheduler, step, best_wer, run_config,
+                av_frames_seen, av_frames_counted_from_step, scaler, train_rows.state_dict(),
+            )
+            if rank_states is not None:
+                state["rank_states"] = rank_states
+            _save(latest, state)
+        if distributed:
+            dist.barrier()
 
     while step < stop_at_step:
         if step == training["encoder_frozen_steps"]:
@@ -321,20 +406,26 @@ def train(
             sum(int(batch["video_lengths"].sum()) for batch in microbatches)
             if model.use_video else 0
         )
+        if distributed:
+            counts = torch.tensor([accumulated_tokens, av_frames_step], device=device)
+            dist.all_reduce(counts)
+            accumulated_tokens, av_frames_step = counts.tolist()
         av_frames_seen += av_frames_step
-        for batch, valid_tokens in zip(microbatches, microbatch_token_counts):
+        for index, (batch, valid_tokens) in enumerate(zip(microbatches, microbatch_token_counts)):
             batch = {
                 key: value.to(device) if isinstance(value, torch.Tensor) else value
                 for key, value in batch.items()
             }
-            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-                output = model(batch)
-                if not torch.isfinite(output.loss):
-                    raise FloatingPointError(f"non-finite training loss at step {step}")
-                weighted_ce = output.loss_components["weighted_loss_ce"]
-                auxiliary_loss = output.loss - weighted_ce
-                loss = weighted_ce * (valid_tokens / accumulated_tokens) + auxiliary_loss / accumulation
-            scaler.scale(loss).backward()
+            sync = forward_model.no_sync() if distributed and index + 1 < accumulation else nullcontext()
+            with sync:
+                with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+                    loss = forward_model(
+                        batch, world_size * valid_tokens / accumulated_tokens, 1 / accumulation
+                    )
+                    output = loss_model.output
+                    if not torch.isfinite(loss):
+                        raise FloatingPointError(f"non-finite training loss at step {step}")
+                scaler.scale(loss).backward()
             losses.append(float(loss.detach()))
             token_nll_sums.append(float(output.token_loss.detach()) * valid_tokens)
             token_counts.append(valid_tokens)
@@ -360,11 +451,19 @@ def train(
                 torch.cuda.synchronize(device)
             profile_update_seconds = time.perf_counter() - profile_started
 
-        if step % 25 == 0 or profile_only:
+        if step % 25 == 0 or step == stop_at_step or profile_only:
+            totals = torch.tensor([sum(losses), sum(token_nll_sums), sum(token_counts)],
+                                  dtype=torch.float64, device=device) if distributed else None
+            if totals is not None:
+                dist.all_reduce(totals)
+                loss_sum, nll_sum, token_count = totals.tolist()
+            else:
+                loss_sum, nll_sum, token_count = sum(losses), sum(token_nll_sums), sum(token_counts)
+
             row = {
                 "step": step,
-                "train_loss": float(sum(losses)),
-                "token_nll_per_token": sum(token_nll_sums) / max(1, sum(token_counts)),
+                "train_loss": loss_sum / world_size,
+                "token_nll_per_token": nll_sum / max(1, token_count),
                 **{f"train/{name}": float(np.mean(values)) for name, values in component_values.items()},
                 **({} if profile_only else {
                     name: np.asarray(values, dtype=np.float64).mean(axis=0).tolist()
@@ -388,18 +487,26 @@ def train(
                     "profile/max_memory_reserved_mb": torch.cuda.max_memory_reserved(device) / (1024 ** 2)
                     if device.type == "cuda" else 0.0,
                 })
-            with log_path.open("a", encoding="utf-8") as output:
-                output.write(json.dumps(row) + "\n")
-            print(json.dumps(row), flush=True)
+            if distributed:
+                peak = torch.tensor([torch.cuda.max_memory_reserved(device)], device=device)
+                peaks = [torch.empty_like(peak) for _ in range(world_size)]
+                dist.all_gather(peaks, peak)
+                row["peak_reserved_mib_by_rank"] = [int(value.item()) / 2**20 for value in peaks]
+                row["rank_local_metrics"] = rank
+            if primary:
+                with log_path.open("a", encoding="utf-8") as output:
+                    output.write(json.dumps(row) + "\n")
+            if primary or profile_only:
+                print(json.dumps(row), flush=True)
 
-        if not profile_only and (step % training["save_steps"] == 0 or step == stop_at_step):
-            _save(latest, _checkpoint(
-                model, optimizer, scheduler, step, best_wer, run_config,
-                av_frames_seen, av_frames_counted_from_step, scaler,
-                train_rows.state_dict(),
-            ))
+        should_save = not profile_only and (step % training["save_steps"] == 0 or step == stop_at_step)
+        if should_save:
+            save_latest()
 
-        if not profile_only and (step % training["eval_steps"] == 0 or step == stop_at_step):
+        should_evaluate = not profile_only and (
+            step % training["eval_steps"] == 0 or (step == stop_at_step and not skip_final_validation)
+        )
+        if should_evaluate and primary:
             wer = evaluate_split(
                 model,
                 validation_rows,
@@ -428,20 +535,20 @@ def train(
             print(json.dumps(row), flush=True)
             if wer < best_wer:
                 best_wer = wer
-                _save(run_dir / "best.pt", _checkpoint(
-                    model, optimizer, scheduler, step, best_wer, run_config,
-                    av_frames_seen, av_frames_counted_from_step, scaler,
-                    train_rows.state_dict(),
-                ))
+                if not latest_only:
+                    _save(run_dir / "best.pt", _checkpoint(
+                        model, optimizer, scheduler, step, best_wer, run_config,
+                        av_frames_seen, av_frames_counted_from_step, scaler,
+                        train_rows.state_dict(),
+                    ))
             with log_path.open("a", encoding="utf-8") as output:
                 output.write(json.dumps(row) + "\n")
-            _save(latest, _checkpoint(
-                model, optimizer, scheduler, step, best_wer, run_config,
-                av_frames_seen, av_frames_counted_from_step, scaler,
-                train_rows.state_dict(),
-            ))
+        if should_evaluate:
+            save_latest()
 
-    return run_dir / ("metrics.jsonl" if profile_only else "best.pt")
+    if distributed:
+        dist.destroy_process_group()
+    return run_dir / ("metrics.jsonl" if profile_only else "latest.pt" if latest_only else "best.pt")
 
 
 def main() -> None:
@@ -459,6 +566,8 @@ def main() -> None:
     parser.add_argument("--profile-unfreeze-encoder", action="store_true")
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--gradient-accumulation-steps", type=int)
+    parser.add_argument("--latest-only", action="store_true")
+    parser.add_argument("--skip-final-validation", action="store_true")
     args = parser.parse_args()
     result = train(
         args.experiment,
@@ -474,8 +583,11 @@ def main() -> None:
         args.batch_size,
         args.gradient_accumulation_steps,
         args.reset_data_on_resume,
+        args.latest_only,
+        args.skip_final_validation,
     )
-    print(f"best_checkpoint={result}", flush=True)
+    if os.environ.get("RANK", "0") == "0":
+        print(f"best_checkpoint={result}" if not args.latest_only else f"latest_checkpoint={result}", flush=True)
 
 
 if __name__ == "__main__":
