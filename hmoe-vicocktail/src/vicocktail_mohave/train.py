@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import argparse
+import copy
 from contextlib import nullcontext
 from datetime import timedelta
 from itertools import islice
 import json
 import os
+import queue
 import random
+import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -35,6 +39,56 @@ class RankRows(IterableDataset):
         rows = iter(self.rows)
         while len(group := list(islice(rows, self.world_size))) == self.world_size:
             yield group[self.rank]
+
+
+class PrefetchBatches:
+    """Read and collate upcoming train batches on a background thread while the GPU computes.
+
+    The stream cursor stays exact: ``cursor`` is the dataset state right after the rows of the last
+    batch handed to the trainer, so batches still waiting in the queue are read again after a
+    resume instead of being skipped. Collation draws from the process-global RNGs on this thread,
+    so augmentation order is not bit-reproducible across runs (the shuffle-buffer refill on resume
+    already breaks exact replay).
+    """
+
+    def __init__(self, loader: DataLoader, rows, depth: int):
+        self.loader, self.rows = loader, rows
+        self.iterator = iter(loader)  # created here: it consumes the global torch RNG
+        self.cursor = rows.state_dict()
+        self.ready: queue.Queue = queue.Queue(maxsize=depth)
+        self.thread = threading.Thread(target=self._produce, name="prefetch-batches", daemon=True)
+
+    def start(self) -> "PrefetchBatches":
+        self.thread.start()
+        return self
+
+    def _produce(self) -> None:
+        try:
+            while True:
+                try:
+                    batch = next(self.iterator)
+                except StopIteration:
+                    self.iterator = iter(self.loader)
+                    try:
+                        batch = next(self.iterator)
+                    except StopIteration as exc:
+                        raise RuntimeError("ViCocktail train split yielded no batches") from exc
+                self.ready.put((self.rows.state_dict(), batch))
+        except BaseException as exc:  # surface loader errors in the training thread
+            self.ready.put((None, exc))
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        state, batch = self.ready.get()
+        if state is None:
+            raise batch
+        self.cursor = state
+        return batch
+
+    def state_dict(self) -> dict:
+        return copy.deepcopy(self.cursor)
 
 
 class DistributedLoss(torch.nn.Module):
@@ -68,6 +122,15 @@ def _scheduler(optimizer, warmup: int, total: int):
 def _save(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + ".tmp")
+    # Fail with a clear message instead of a half-written zip when the disk cannot hold the
+    # new file next to the old one (Kaggle's /kaggle/working is a hard 20 GB volume).
+    needed = path.stat().st_size if path.is_file() else 0
+    free = shutil.disk_usage(path.parent).free
+    if needed and free < needed * 1.02:
+        raise OSError(
+            f"not enough space to write {temp}: {free / 2**30:.1f} GiB free, "
+            f"~{needed / 2**30:.1f} GiB needed"
+        )
     torch.save(state, temp)
     temp.replace(path)
 
@@ -118,6 +181,17 @@ def _restore_rng(rng: dict) -> None:
             torch.cuda.set_rng_state_all(rng["cuda"])
 
 
+def _clone_cpu_tensors(value):
+    """Copy CPU tensors so nothing keeps the mmapped checkpoint file alive after restore."""
+    if isinstance(value, torch.Tensor):
+        return value.clone() if value.device.type == "cpu" else value
+    if isinstance(value, dict):
+        return {key: _clone_cpu_tensors(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_clone_cpu_tensors(item) for item in value)
+    return value
+
+
 def _restore(
     path: Path, model, optimizer, scheduler, scaler, train_rows,
     restore_optimizer: bool = True,
@@ -151,15 +225,22 @@ def _restore(
         print("resume_data=stream_restarted", flush=True)
     else:
         print("resume_warning=checkpoint_has_no_train_data_state_stream_restarts", flush=True)
-    rng = local_state["rng"] if same_layout or rank == 0 else None
-    step = int(state["step"])
-    return (
-        step,
+    rng = _clone_cpu_tensors(local_state["rng"]) if same_layout or rank == 0 else None
+    # Adam keeps its CPU "step" tensors as views of the loaded state. With mmap=True they would pin
+    # the whole checkpoint file on disk even after latest.pt is replaced (Kaggle session B ran out
+    # of its 20 GB at the second save), so copy them out and drop every reference to the file.
+    for parameter_state in optimizer.state.values():
+        for key, item in list(parameter_state.items()):
+            parameter_state[key] = _clone_cpu_tensors(item)
+    result = (
+        int(state["step"]),
         float(state["best_wer"]),
         int(state.get("av_frames_seen", 0)),
-        int(state.get("av_frames_counted_from_step", step)),
+        int(state.get("av_frames_counted_from_step", int(state["step"]))),
         rng,
     )
+    del state, rank_states, local_state, data_state
+    return result
 
 
 def train(
@@ -178,7 +259,13 @@ def train(
     reset_data_on_resume: bool = False,
     latest_only: bool = False,
     skip_final_validation: bool = False,
+    time_budget_seconds: float | None = None,
+    best_dir: Path | None = None,
+    save_steps: int | None = None,
+    prefetch_batches: int = 0,
+    resume_from: Path | None = None,
 ) -> Path:
+    started_at = time.monotonic()
     if experiment not in {"E1", "E2", "E3"}:
         raise ValueError("experiment must be E1, E2, or E3")
     config = yaml.safe_load(config_path.read_text())
@@ -207,6 +294,10 @@ def train(
         if validation_eval_samples < 1:
             raise ValueError("validation_eval_samples must be positive")
         training["validation_eval_samples"] = validation_eval_samples
+    if save_steps is not None:
+        if save_steps < 1:
+            raise ValueError("save_steps must be positive")
+        training["save_steps"] = save_steps
     if stop_at_step is not None and stop_at_step < 1:
         raise ValueError("stop_at_step must be positive")
     stop_at_step = min(stop_at_step or training["max_steps"], training["max_steps"])
@@ -220,7 +311,10 @@ def train(
             raise ValueError("Distributed mode currently supports the frozen encoder stage only")
         local_rank = int(os.environ["LOCAL_RANK"])
         torch.cuda.set_device(local_rank)
-        dist.init_process_group("nccl", timeout=timedelta(hours=1))
+        # Rank 1 waits in a collective while rank 0 runs validation; 1h was too tight on T4.
+        dist.init_process_group(
+            "nccl", timeout=timedelta(hours=3), device_id=torch.device("cuda", local_rank),
+        )
         print(f"rank={rank} device=cuda:{local_rank} gpu={torch.cuda.get_device_name()}", flush=True)
         run_config["world_size"] = world_size
     _seed(training["seed"] + rank)
@@ -313,14 +407,16 @@ def train(
         num_workers=0,
     )
     latest = run_dir / "latest.pt"
+    best_path = (best_dir or run_dir) / "best.pt"
     step, best_wer, av_frames_seen, av_frames_counted_from_step = 0, float("inf"), 0, 0
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     resume_rng = None
     if resume:
-        if not latest.is_file():
-            raise FileNotFoundError(f"cannot resume; checkpoint missing: {latest}")
+        source_checkpoint = resume_from or latest
+        if not source_checkpoint.is_file():
+            raise FileNotFoundError(f"cannot resume; checkpoint missing: {source_checkpoint}")
         (step, best_wer, av_frames_seen, av_frames_counted_from_step, resume_rng) = _restore(
-            latest, model, optimizer, scheduler, scaler, train_rows,
+            source_checkpoint, model, optimizer, scheduler, scaler, train_rows,
             restore_optimizer=not reset_optimizer_on_resume,
             restore_data_state=not reset_data_on_resume,
             rank=rank, world_size=world_size,
@@ -333,10 +429,17 @@ def train(
         _truncate_metrics(log_path, step)
     elif primary:
         log_path.unlink(missing_ok=True)
-    batches = iter(train_loader)
+    prefetcher = PrefetchBatches(train_loader, train_rows, prefetch_batches) if prefetch_batches > 0 else None
+    batches = prefetcher if prefetcher is not None else iter(train_loader)
     if resume_rng is not None:
         # Creating a DataLoader iterator consumes the global torch RNG.
         _restore_rng(resume_rng)
+    if prefetcher is not None:
+        prefetcher.start()
+
+    def data_state() -> dict:
+        # Position after the last batch the trainer consumed, not after what is prefetched.
+        return prefetcher.state_dict() if prefetcher is not None else train_rows.state_dict()
     accumulation = training["gradient_accumulation_steps"]
     optimizer.zero_grad(set_to_none=True)
     model.train()
@@ -351,7 +454,7 @@ def train(
         rank_states = None
         if distributed:
             local_state = {
-                "train_data_state": train_rows.state_dict(),
+                "train_data_state": data_state(),
                 "rng": {
                     "python": random.getstate(), "numpy": np.random.get_state(),
                     "torch": torch.get_rng_state(), "cuda": [torch.cuda.get_rng_state()],
@@ -363,7 +466,7 @@ def train(
         if primary:
             state = _checkpoint(
                 model, optimizer, scheduler, step, best_wer, run_config,
-                av_frames_seen, av_frames_counted_from_step, scaler, train_rows.state_dict(),
+                av_frames_seen, av_frames_counted_from_step, scaler, data_state(),
             )
             if rank_states is not None:
                 state["rank_states"] = rank_states
@@ -371,7 +474,15 @@ def train(
         if distributed:
             dist.barrier()
 
+    loop_started = time.monotonic()
+    loop_start_step = step
+    data_seconds_total = 0.0
+    longest_video_seen = 0
+    save_seconds_last = 0.0
+    eval_seconds_last = 3600.0  # pessimistic until the first validation in this session is timed
+
     while step < stop_at_step:
+        update_started = time.monotonic()
         if step == training["encoder_frozen_steps"]:
             for parameter in encoder_params:
                 parameter.requires_grad_(True)
@@ -394,6 +505,8 @@ def train(
                 except StopIteration as exc:
                     raise RuntimeError("ViCocktail train split yielded no batches") from exc
             microbatches.append(batch)
+        data_seconds = time.monotonic() - update_started
+        data_seconds_total += data_seconds
         profile_data_seconds = time.perf_counter() - profile_started if profile_only else 0.0
         microbatch_token_counts = [
             int(batch["labels"].ne(model.ignore_id).sum()) + batch["labels"].shape[0]
@@ -406,10 +519,17 @@ def train(
             sum(int(batch["video_lengths"].sum()) for batch in microbatches)
             if model.use_video else 0
         )
+        # Longest clip in this update (batch size 1 on Kaggle): it sets the activation peak.
+        longest_video = max(int(batch["video_lengths"].max()) for batch in microbatches) if model.use_video else 0
+        longest_audio = max(int(batch["audio_lengths"].max()) for batch in microbatches)
         if distributed:
             counts = torch.tensor([accumulated_tokens, av_frames_step], device=device)
             dist.all_reduce(counts)
             accumulated_tokens, av_frames_step = counts.tolist()
+            longest = torch.tensor([longest_video, longest_audio], device=device)
+            dist.all_reduce(longest, op=dist.ReduceOp.MAX)
+            longest_video, longest_audio = longest.tolist()
+        longest_video_seen = max(longest_video_seen, int(longest_video))
         av_frames_seen += av_frames_step
         for index, (batch, valid_tokens) in enumerate(zip(microbatches, microbatch_token_counts)):
             batch = {
@@ -473,9 +593,18 @@ def train(
                 }),
                 "train/gradient_norm": float(grad_norm),
                 "train/av_frames_per_update": av_frames_step,
+                "train/longest_video_frames": longest_video,
+                "train/longest_audio_samples": longest_audio,
+                "train/longest_video_frames_session": longest_video_seen,
                 "train/av_frames_seen": av_frames_seen,
                 "train/av_frames_counted_from_step": av_frames_counted_from_step,
                 "lr": scheduler.get_last_lr(),
+                "time/update_seconds": time.monotonic() - update_started,
+                "time/data_seconds": data_seconds,
+                "time/avg_update_seconds": (time.monotonic() - loop_started) / (step - loop_start_step),
+                "time/avg_data_seconds": data_seconds_total / (step - loop_start_step),
+                "time/last_save_seconds": save_seconds_last,
+                "time/elapsed_seconds": time.monotonic() - started_at,
             }
             if profile_only:
                 row.update({
@@ -499,14 +628,42 @@ def train(
             if primary or profile_only:
                 print(json.dumps(row), flush=True)
 
-        should_save = not profile_only and (step % training["save_steps"] == 0 or step == stop_at_step)
+        out_of_time = False
+        if time_budget_seconds is not None and not profile_only:
+            # Leave room for one more update, a save and a slow update before the hard session limit.
+            average = (time.monotonic() - loop_started) / (step - loop_start_step)
+            reserve = 2 * average + max(save_seconds_last, 120.0)
+            if (step + 1) % training["eval_steps"] == 0:
+                reserve += eval_seconds_last + max(save_seconds_last, 120.0)
+            flag = torch.tensor(
+                [float(time.monotonic() - started_at + reserve > time_budget_seconds)], device=device,
+            )
+            if distributed:
+                dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+            out_of_time = bool(flag.item())
+
+        should_save = not profile_only and (
+            step % training["save_steps"] == 0 or step == stop_at_step or out_of_time
+        )
         if should_save:
+            save_started = time.monotonic()
             save_latest()
+            save_seconds_last = time.monotonic() - save_started
+            if primary:
+                print(json.dumps({"step": step, "save_seconds": save_seconds_last}), flush=True)
+        if out_of_time:
+            if primary:
+                print(json.dumps({"step": step, "stopped_by_time_budget": True,
+                                  "elapsed_seconds": time.monotonic() - started_at}), flush=True)
+            break
 
         should_evaluate = not profile_only and (
             step % training["eval_steps"] == 0 or (step == stop_at_step and not skip_final_validation)
         )
+        eval_started = time.monotonic()
         if should_evaluate and primary:
+            # Hand cached training blocks back before beam search allocates on the same GPU.
+            torch.cuda.empty_cache()
             wer = evaluate_split(
                 model,
                 validation_rows,
@@ -536,19 +693,20 @@ def train(
             if wer < best_wer:
                 best_wer = wer
                 if not latest_only:
-                    _save(run_dir / "best.pt", _checkpoint(
+                    _save(best_path, _checkpoint(
                         model, optimizer, scheduler, step, best_wer, run_config,
                         av_frames_seen, av_frames_counted_from_step, scaler,
-                        train_rows.state_dict(),
+                        data_state(),
                     ))
             with log_path.open("a", encoding="utf-8") as output:
                 output.write(json.dumps(row) + "\n")
         if should_evaluate:
             save_latest()
+            eval_seconds_last = time.monotonic() - eval_started
 
     if distributed:
         dist.destroy_process_group()
-    return run_dir / ("metrics.jsonl" if profile_only else "latest.pt" if latest_only else "best.pt")
+    return run_dir / "metrics.jsonl" if profile_only else latest if latest_only else best_path
 
 
 def main() -> None:
@@ -568,6 +726,20 @@ def main() -> None:
     parser.add_argument("--gradient-accumulation-steps", type=int)
     parser.add_argument("--latest-only", action="store_true")
     parser.add_argument("--skip-final-validation", action="store_true")
+    parser.add_argument(
+        "--time-budget-seconds", type=float,
+        help="save latest.pt and stop before this many seconds since start (e.g. Kaggle's 12h limit)",
+    )
+    parser.add_argument("--best-dir", type=Path, help="where best.pt is written (default: run dir)")
+    parser.add_argument(
+        "--resume-from", type=Path,
+        help="checkpoint to resume from instead of RUN_DIR/latest.pt (e.g. a read-only Kaggle input)",
+    )
+    parser.add_argument("--save-steps", type=int, help="override training.save_steps (latest.pt cadence)")
+    parser.add_argument(
+        "--prefetch-batches", type=int, default=0,
+        help="collate this many train batches ahead on a background thread (0 = inline, as before)",
+    )
     args = parser.parse_args()
     result = train(
         args.experiment,
@@ -585,6 +757,11 @@ def main() -> None:
         args.reset_data_on_resume,
         args.latest_only,
         args.skip_final_validation,
+        args.time_budget_seconds,
+        args.best_dir,
+        args.save_steps,
+        args.prefetch_batches,
+        args.resume_from,
     )
     if os.environ.get("RANK", "0") == "0":
         print(f"best_checkpoint={result}" if not args.latest_only else f"latest_checkpoint={result}", flush=True)
