@@ -23,22 +23,45 @@ import yaml
 
 from .data import (
     ViCocktailCollator,
+    _text,
     build_interference_audio_pool,
     load_fixed_validation_samples,
     load_train_validation,
+    validation_sample_ids,
 )
 from .evaluate import evaluate_split, save_fixed_validation_samples
 from .model import Recognizer
 
 
 class RankRows(IterableDataset):
-    def __init__(self, rows, rank, world_size):
+    """Give each rank its own row of every ``world_size`` group, minus ``exclude_ids``.
+
+    Every rank reads the same stream and drops the same rows, so the groups stay aligned. Train is
+    ``rows.skip(validation)`` of one shuffle order; from the second epoch on that order changes, so
+    validation rows would land in train unless they are dropped by ``sample_id``.
+    """
+
+    def __init__(self, rows, rank, world_size, exclude_ids=frozenset()):
         self.rows, self.rank, self.world_size = rows, rank, world_size
+        self.exclude_ids = frozenset(exclude_ids)
 
     def __iter__(self):
         rows = iter(self.rows)
+        if self.exclude_ids:
+            rows = (row for row in rows if _text(row["sample_id"]).strip() not in self.exclude_ids)
         while len(group := list(islice(rows, self.world_size))) == self.world_size:
             yield group[self.rank]
+
+
+def _start_next_epoch(rows) -> None:
+    """Move an exhausted HF stream to its next epoch: a new shuffle order, read from the start.
+
+    Without this a stream resumed at its end stays empty: HF reapplies the saved (exhausted) state
+    on every new iterator while the epoch still matches the checkpoint's.
+    """
+    if hasattr(rows, "set_epoch"):
+        rows.set_epoch(rows.epoch + 1)
+        print(f"train_stream_epoch={rows.epoch}", flush=True)
 
 
 class PrefetchBatches:
@@ -68,6 +91,7 @@ class PrefetchBatches:
                 try:
                     batch = next(self.iterator)
                 except StopIteration:
+                    _start_next_epoch(self.rows)
                     self.iterator = iter(self.loader)
                     try:
                         batch = next(self.iterator)
@@ -220,6 +244,9 @@ def _restore(
     if data_state is not None and restore_data_state:
         # shortcut: shuffle-buffer order changes on resume, serialize the buffer if exact sample replay is required.
         train_rows.load_state_dict(data_state)
+        if hasattr(train_rows, "set_epoch"):
+            # HF applies a saved state only while the dataset's epoch equals the state's epoch.
+            train_rows.set_epoch(int(data_state.get("epoch", 0)))
         print("resume_data=stream_cursor_restored_shuffle_buffer_refilled", flush=True)
     elif data_state is not None:
         print("resume_data=stream_restarted", flush=True)
@@ -400,8 +427,9 @@ def train(
         speech_dataset=interference_audio,
     )
     validation_collator = ViCocktailCollator(source_root, tokenizer_root, subset="val")
+    excluded_ids = set() if profile_only else validation_sample_ids(validation_rows)
     train_loader = DataLoader(
-        RankRows(train_rows, rank, world_size) if distributed else train_rows,
+        RankRows(train_rows, rank, world_size, excluded_ids) if distributed or excluded_ids else train_rows,
         batch_size=training["batch_size"],
         collate_fn=train_collator,
         num_workers=0,
@@ -499,6 +527,7 @@ def train(
             try:
                 batch = next(batches)
             except StopIteration:
+                _start_next_epoch(train_rows)
                 batches = iter(train_loader)
                 try:
                     batch = next(batches)

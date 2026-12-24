@@ -40,6 +40,14 @@ def load_train_validation(dataset_id: str, revision: str, count: int, seed: int,
     return train, validation
 
 
+def validation_sample_ids(rows) -> set[str]:
+    """IDs of every validation row, to keep them out of train once the shuffle order changes."""
+    ids = {_text(row["sample_id"]).strip() for row in rows}
+    if not ids:
+        raise RuntimeError("validation split yielded no sample IDs")
+    return ids
+
+
 def load_fixed_validation_samples(rows, count: int, manifest_path: str | Path):
     if count < 1:
         raise ValueError("fixed validation sample count must be positive")

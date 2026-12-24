@@ -51,11 +51,14 @@ export OMP_NUM_THREADS=2
 unset HF_HUB_ENABLE_HF_TRANSFER
 # Fewer fragmented blocks when clip lengths vary; leaves more headroom on the 15 GB T4.
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+# An update pulls all 32 microbatches before computing, so a 2-deep queue left ~30 clips to decode
+# while the GPU idled (~4 s of a ~14 s update). 64 = two updates lets the reader thread decode the
+# next update's clips during this one's forward/backward; it does not change samples or their order.
 "$python_bin" -m torch.distributed.run --standalone --nproc-per-node=2 \
   --module vicocktail_mohave.train --experiment E3 --run-dir "$run_root" \
   --resume --stop-at-step "$stop" --batch-size 1 --gradient-accumulation-steps 32 \
   --save-steps "${SAVE_STEPS:-250}" \
-  --prefetch-batches "${PREFETCH_BATCHES:-2}" \
+  --prefetch-batches "${PREFETCH_BATCHES:-64}" \
   "${extra[@]}" 2>&1 | tee "$run_root/E3/train.log"
 if [ "$mode" = train ] && [ -f "$best_dir/best.pt" ]; then
   cp "$best_dir/best.pt" "$run_root/E3/best.pt"

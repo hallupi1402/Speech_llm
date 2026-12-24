@@ -18,7 +18,7 @@ import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCHED = ("src/vicocktail_mohave/train.py", "scripts/kaggle_e3.sh")
+PATCHED = ("src/vicocktail_mohave/train.py", "src/vicocktail_mohave/data.py", "scripts/kaggle_e3.sh")
 CODE_DATASET = "kaggle-e3-step5000-pilot-inputs"
 # Kaggle stores symlinks inside the uploaded HF cache as empty files; restore them.
 CACHE_LINKS = {
