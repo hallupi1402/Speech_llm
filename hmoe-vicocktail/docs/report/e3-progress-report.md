@@ -1,6 +1,6 @@
 # AVSR tiếng Việt trên ViCocktail với decoder H-MoE (MoHAVE)
 
-Update: 30/12/2026 · Branch: `exp/vi-moe`
+Update: 30/12/2026 · Branch: `exp/vi-moe-e3`
 
 ## 1. Tóm tắt
 
@@ -199,6 +199,8 @@ Số liệu dưới đây là trung bình trên các step 26000–27150, lấy t
   2. Router trong nhóm không nhận gradient từ loss nhận dạng (mục 4.5), nên việc phân chuyên môn giữa các expert chủ yếu do loss balance quyết định.
 
 ## 7. Phụ lục: vị trí code và dữ liệu
+
+Code: [hallupi1402/Speech_llm, nhánh `exp/vi-moe-e3`, thư mục `hmoe-vicocktail`](https://github.com/hallupi1402/Speech_llm/tree/exp/vi-moe-e3/hmoe-vicocktail). Các đường dẫn trong bảng tính từ thư mục này.
 
 | Nội dung | Vị trí |
 | --- | --- |
