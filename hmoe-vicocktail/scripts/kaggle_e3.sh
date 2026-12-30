@@ -49,6 +49,8 @@ export PYTHONPATH="$PWD/references/AVSRCocktail:$PWD/src"
 export HF_HOME=${HF_HOME:-/tmp/vicocktail-hf}
 export OMP_NUM_THREADS=2
 unset HF_HUB_ENABLE_HF_TRANSFER
+# The 10 s default read timeout killed a session at hour 10.9 (TimeoutError mid-shard on the train stream).
+export HF_HUB_DOWNLOAD_TIMEOUT=${HF_HUB_DOWNLOAD_TIMEOUT:-120}
 # Fewer fragmented blocks when clip lengths vary; leaves more headroom on the 15 GB T4.
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # An update pulls all 32 microbatches before computing, so a 2-deep queue left ~30 clips to decode
